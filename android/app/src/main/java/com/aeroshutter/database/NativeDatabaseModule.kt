@@ -123,7 +123,7 @@ class NativeDatabaseModule(private val reactContext: ReactApplicationContext) :
     }
 
     private class TetherFlowDbHelper(context: Context) :
-        SQLiteOpenHelper(context, "tetherflow.db", null, 1) {
+        SQLiteOpenHelper(context, "tetherflow.db", null, 2) {
 
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("""
@@ -160,7 +160,9 @@ class NativeDatabaseModule(private val reactContext: ReactApplicationContext) :
                     exif_shutter_speed TEXT,
                     exif_iso INTEGER,
                     exif_captured_at INTEGER,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    graded_path TEXT,
+                    graded_preset_id TEXT
                 )
             """.trimIndent())
 
@@ -187,14 +189,73 @@ class NativeDatabaseModule(private val reactContext: ReactApplicationContext) :
                 )
             """.trimIndent())
 
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS presets (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    category TEXT,
+                    description TEXT,
+                    adjustments_json TEXT NOT NULL,
+                    lut_path TEXT,
+                    lut_size INTEGER,
+                    is_builtin INTEGER DEFAULT 0,
+                    sort_order INTEGER DEFAULT 0,
+                    created_at INTEGER,
+                    updated_at INTEGER
+                )
+            """.trimIndent())
+
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT
+                )
+            """.trimIndent())
+
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_photos_session ON photos(session_id)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_photos_created ON photos(created_at DESC)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_upload_queue_status ON upload_queue(status)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_upload_queue_session ON upload_queue(session_id)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_presets_category ON presets(category)")
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            // Future schema migrations
+            if (oldVersion < 2) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS presets (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL,
+                        category TEXT,
+                        description TEXT,
+                        adjustments_json TEXT NOT NULL,
+                        lut_path TEXT,
+                        lut_size INTEGER,
+                        is_builtin INTEGER DEFAULT 0,
+                        sort_order INTEGER DEFAULT 0,
+                        created_at INTEGER,
+                        updated_at INTEGER
+                    )
+                """.trimIndent())
+
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS app_settings (
+                        key TEXT PRIMARY KEY NOT NULL,
+                        value TEXT
+                    )
+                """.trimIndent())
+
+                try {
+                    db.execSQL("ALTER TABLE photos ADD COLUMN graded_path TEXT")
+                } catch (e: Exception) {
+                    // Column may already exist
+                }
+                try {
+                    db.execSQL("ALTER TABLE photos ADD COLUMN graded_preset_id TEXT")
+                } catch (e: Exception) {
+                    // Column may already exist
+                }
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_presets_category ON presets(category)")
+            }
         }
     }
 }

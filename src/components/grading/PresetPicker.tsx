@@ -1,7 +1,8 @@
 import React from 'react';
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Alert } from 'react-native';
 import { useApp } from '../../context/AppContext';
 import { PhotoPreset } from '../../types/preset';
+import { presetManager } from '../../services/preset/PresetManager';
 
 interface PresetPickerProps {
   presets: PhotoPreset[];
@@ -17,6 +18,25 @@ export const PresetPicker: React.FC<PresetPickerProps> = ({
   onOpenImportModal,
 }) => {
   const { theme } = useApp();
+
+  const handleLongPress = (preset: PhotoPreset) => {
+    if (preset.isBuiltIn) return;
+
+    Alert.alert(
+      'Preset Options',
+      `Manage "${preset.name}":`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete Preset',
+          style: 'destructive',
+          onPress: async () => {
+            await presetManager.deleteCustomPreset(preset.id);
+          },
+        },
+      ]
+    );
+  };
 
   return (
     <View style={styles.container}>
@@ -37,6 +57,7 @@ export const PresetPicker: React.FC<PresetPickerProps> = ({
               key={preset.id}
               activeOpacity={0.8}
               onPress={() => onSelectPreset(preset)}
+              onLongPress={() => handleLongPress(preset)}
               style={[
                 styles.presetItem,
                 {
@@ -98,18 +119,18 @@ const styles = StyleSheet.create({
   },
   scroll: {
     paddingHorizontal: 16,
+    gap: 8,
   },
   presetItem: {
-    width: 96,
+    width: 90,
     borderRadius: 8,
     padding: 8,
     alignItems: 'center',
-    marginRight: 8,
   },
   colorPreview: {
-    width: '100%',
-    height: 48,
-    borderRadius: 6,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     marginBottom: 6,
     justifyContent: 'center',
     alignItems: 'center',
@@ -123,10 +144,10 @@ const styles = StyleSheet.create({
   presetName: {
     fontSize: 11,
     textAlign: 'center',
+    marginBottom: 2,
   },
   categoryTag: {
     fontSize: 9,
-    marginTop: 2,
+    textAlign: 'center',
   },
 });
-

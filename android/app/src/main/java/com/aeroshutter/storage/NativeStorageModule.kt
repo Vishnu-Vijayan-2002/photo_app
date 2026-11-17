@@ -14,6 +14,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.ByteArrayInputStream
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -374,6 +375,165 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                 promise.resolve(filePath)
             } catch (e: Exception) {
                 promise.resolve(filePath)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun writeFileBytes(filePath: String, base64Chunk: String, append: Boolean, promise: Promise) {
+        try {
+            val cleanPath = filePath.replace("file://", "")
+            val file = File(cleanPath)
+            file.parentFile?.mkdirs()
+            val bytes = android.util.Base64.decode(base64Chunk, android.util.Base64.NO_WRAP)
+            val fos = FileOutputStream(file, append)
+            fos.write(bytes)
+            fos.flush()
+            fos.close()
+            promise.resolve(file.length().toDouble())
+        } catch (e: Exception) {
+            promise.reject("WRITE_FILE_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun copyExif(sourcePath: String, destPath: String, promise: Promise) {
+        try {
+            val cleanSrc = sourcePath.replace("file://", "")
+            val cleanDest = destPath.replace("file://", "")
+            val srcFile = File(cleanSrc)
+            val destFile = File(cleanDest)
+            if (!srcFile.exists() || !destFile.exists()) {
+                promise.reject("EXIF_ERROR", "Source or destination file does not exist")
+                return
+            }
+
+            val srcExif = androidx.exifinterface.media.ExifInterface(srcFile.absolutePath)
+            val destExif = androidx.exifinterface.media.ExifInterface(destFile.absolutePath)
+
+            val tags = arrayOf(
+                androidx.exifinterface.media.ExifInterface.TAG_MAKE,
+                androidx.exifinterface.media.ExifInterface.TAG_MODEL,
+                androidx.exifinterface.media.ExifInterface.TAG_LENS_MAKE,
+                androidx.exifinterface.media.ExifInterface.TAG_LENS_MODEL,
+                androidx.exifinterface.media.ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME,
+                androidx.exifinterface.media.ExifInterface.TAG_F_NUMBER,
+                androidx.exifinterface.media.ExifInterface.TAG_FOCAL_LENGTH,
+                androidx.exifinterface.media.ExifInterface.TAG_DATETIME,
+                androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL,
+                androidx.exifinterface.media.ExifInterface.TAG_DATETIME_DIGITIZED,
+                androidx.exifinterface.media.ExifInterface.TAG_WHITE_BALANCE,
+                androidx.exifinterface.media.ExifInterface.TAG_FLASH
+            )
+
+            for (tag in tags) {
+                val value = srcExif.getAttribute(tag)
+                if (value != null) {
+                    destExif.setAttribute(tag, value)
+                }
+            }
+
+            // Fix orientation to normal (1) for exported graded photo
+            destExif.setAttribute(
+                androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL.toString()
+            )
+
+            destExif.saveAttributes()
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("EXIF_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun extractEmbeddedJpeg(filePath: String, promise: Promise) {
+        Thread {
+            try {
+                val cleanPath = filePath.replace("file://", "")
+                val srcFile = File(cleanPath)
+                if (!srcFile.exists()) {
+                    promise.reject("FILE_NOT_FOUND", "RAW file not found: $cleanPath")
+                    return@Thread
+                }
+
+                val ext = srcFile.extension.uppercase()
+                if (ext == "JPG" || ext == "JPEG") {
+                    promise.resolve("file://" + srcFile.absolutePath)
+                    return@Thread
+                }
+
+                val previewsDir = File(reactContext.filesDir, "previews")
+                if (!previewsDir.exists()) previewsDir.mkdirs()
+                val previewFile = File(previewsDir, "${srcFile.nameWithoutExtension}_preview.jpg")
+
+                if (previewFile.exists() && previewFile.length() > 50000L) {
+                    promise.resolve("file://" + previewFile.absolutePath)
+                    return@Thread
+                }
+
+                val raf = RandomAccessFile(srcFile, "r")
+                val fileLen = raf.length()
+
+                var largestJpegOffset = -1L
+                var largestJpegLength = 0L
+
+                val scanLimit = Math.min(fileLen, 40L * 1024 * 1024)
+                val chunkSize = 256 * 1024
+                val buffer = ByteArray(chunkSize + 2)
+
+                var pos = 0L
+                var currentSoi = -1L
+
+                while (pos < scanLimit) {
+                    raf.seek(pos)
+                    val read = raf.read(buffer, 0, chunkSize)
+                    if (read <= 2) break
+
+                    for (i in 0 until read - 2) {
+                        val absPos = pos + i
+                        if (buffer[i] == 0xFF.toByte() &&
+                            buffer[i + 1] == 0xD8.toByte() &&
+                            buffer[i + 2] == 0xFF.toByte()) {
+                            currentSoi = absPos
+                        } else if (currentSoi != -1L &&
+                                   buffer[i] == 0xFF.toByte() &&
+                                   buffer[i + 1] == 0xD9.toByte()) {
+                            val candidateLen = (absPos + 2) - currentSoi
+                            if (candidateLen > largestJpegLength && candidateLen > 64 * 1024) {
+                                largestJpegOffset = currentSoi
+                                largestJpegLength = candidateLen
+                            }
+                            currentSoi = -1L
+                        }
+                    }
+                    pos += read - 2
+                }
+
+                if (largestJpegOffset != -1L && largestJpegLength > 64 * 1024) {
+                    raf.seek(largestJpegOffset)
+                    val fos = FileOutputStream(previewFile)
+                    val copyBuf = ByteArray(64 * 1024)
+                    var remaining = largestJpegLength
+                    while (remaining > 0) {
+                        val toRead = Math.min(copyBuf.size.toLong(), remaining).toInt()
+                        val bytesRead = raf.read(copyBuf, 0, toRead)
+                        if (bytesRead <= 0) break
+                        fos.write(copyBuf, 0, bytesRead)
+                        remaining -= bytesRead
+                    }
+                    fos.flush()
+                    fos.close()
+                    raf.close()
+                    promise.resolve("file://" + previewFile.absolutePath)
+                    return@Thread
+                }
+
+                raf.close()
+                promise.reject("NO_PREVIEW_FOUND", "No valid embedded JPEG preview found in ${srcFile.name}")
+            } catch (e: Exception) {
+                promise.reject("EXTRACT_ERROR", e.message, e)
             }
         }.start()
     }

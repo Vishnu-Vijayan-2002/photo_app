@@ -15,7 +15,8 @@ import { resumableUploader } from '../cloud/ResumableUploader';
 import { googleDriveService } from '../cloud/GoogleDriveService';
 import { googleAuthService } from '../cloud/GoogleAuthService';
 import { networkMonitor } from './NetworkMonitor';
-import { cameraManager } from '../camera/CameraManager';
+import { imageExportManager } from '../image/ImageExportManager';
+import { presetManager } from '../preset/PresetManager';
 
 export class UploadQueueManager {
   private static instance: UploadQueueManager;
@@ -57,20 +58,6 @@ export class UploadQueueManager {
   }
 
   private setupListeners() {
-    // Ingest newly captured photos immediately into the upload queue
-    cameraManager.subscribeToPhotos(async (photo: Photo) => {
-      try {
-        if (this.currentMode === 'PRESET_MODE') {
-          await this.enqueuePresetPhoto(photo);
-        } else {
-          // Immediately enqueue and process upload
-          await this.enqueuePhoto(photo);
-        }
-      } catch (err) {
-        console.error('Failed to auto-enqueue captured photo:', err);
-      }
-    });
-
     // Auto-resume queue when Google Account becomes authenticated
     googleAuthService.subscribe((acc) => {
       if (acc && acc.accessToken) {
@@ -126,23 +113,54 @@ export class UploadQueueManager {
     if (workflow === 'RAW_ONLY') {
       await this.enqueuePhoto(photo);
     } else if (workflow === 'GRADED_ONLY') {
-      const gradedFileName = photo.fileName.replace(/\.[^/.]+$/, '') + `_${this.presetConfig.selectedPresetId}.jpg`;
-      await this.enqueuePhoto({
-        ...photo,
-        id: photo.id + '_graded',
-        fileName: gradedFileName,
-        mimeType: 'image/jpeg',
-      });
+      try {
+        let gradedPath = photo.gradedPath;
+        let fileSize = photo.fileSize;
+        if (!gradedPath) {
+          const preset = presetManager.getPresetById(this.presetConfig.selectedPresetId) || presetManager.getAllPresets()[0];
+          const res = await imageExportManager.exportGraded(photo, preset);
+          gradedPath = res.gradedPath;
+          fileSize = res.fileSize;
+        }
+        const gradedFileName = photo.fileName.replace(/\.[^/.]+$/, '') + `_${this.presetConfig.selectedPresetId}.jpg`;
+        await this.enqueuePhoto({
+          ...photo,
+          id: photo.id + '_graded',
+          fileName: gradedFileName,
+          localPath: gradedPath,
+          fileSize,
+          mimeType: 'image/jpeg',
+          isRaw: false,
+        });
+      } catch (err: any) {
+        console.error('Failed to export graded photo for GRADED_ONLY:', err);
+        throw err;
+      }
     } else if (workflow === 'DUAL_TRANSFER') {
       // Dual Upload: Both original RAW and Graded JPEG
       await this.enqueuePhoto(photo);
-      const gradedFileName = photo.fileName.replace(/\.[^/.]+$/, '') + `_${this.presetConfig.selectedPresetId}.jpg`;
-      await this.enqueuePhoto({
-        ...photo,
-        id: photo.id + '_graded',
-        fileName: gradedFileName,
-        mimeType: 'image/jpeg',
-      });
+      try {
+        let gradedPath = photo.gradedPath;
+        let fileSize = photo.fileSize;
+        if (!gradedPath) {
+          const preset = presetManager.getPresetById(this.presetConfig.selectedPresetId) || presetManager.getAllPresets()[0];
+          const res = await imageExportManager.exportGraded(photo, preset);
+          gradedPath = res.gradedPath;
+          fileSize = res.fileSize;
+        }
+        const gradedFileName = photo.fileName.replace(/\.[^/.]+$/, '') + `_${this.presetConfig.selectedPresetId}.jpg`;
+        await this.enqueuePhoto({
+          ...photo,
+          id: photo.id + '_graded',
+          fileName: gradedFileName,
+          localPath: gradedPath,
+          fileSize,
+          mimeType: 'image/jpeg',
+          isRaw: false,
+        });
+      } catch (err: any) {
+        console.error('Failed to export graded photo for DUAL_TRANSFER:', err);
+      }
     }
   }
 

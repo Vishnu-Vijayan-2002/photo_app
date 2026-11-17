@@ -6,7 +6,7 @@
  *   - Top Header Bar: High-contrast primary "Apply" action on the right, Cancel/Reset on the left.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -19,6 +19,7 @@ import {
   Dimensions,
   Alert,
 } from 'react-native';
+import { Canvas, Rect, Shader, ImageShader, useImage } from '@shopify/react-native-skia';
 import { useApp } from '../context/AppContext';
 import { Button } from '../components/common/Button';
 import { Badge } from '../components/common/Badge';
@@ -27,6 +28,8 @@ import { Photo } from '../types/photo';
 import { PhotoPreset, ColorGradingAdjustments, TransferChoice } from '../types/preset';
 import { presetManager, BUILT_IN_PRESETS } from '../services/preset/PresetManager';
 import { ColorGradingEngine, DEFAULT_ADJUSTMENTS } from '../services/image/ColorGradingEngine';
+import { getGradingRuntimeEffect } from '../services/image/gradingShader';
+import { imageExportManager } from '../services/image/ImageExportManager';
 import { uploadQueueManager } from '../services/queue/UploadQueueManager';
 import { photoStorageManager } from '../services/storage/PhotoStorageManager';
 import { photoRepo } from '../database/photoRepository';
@@ -85,7 +88,8 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
 
   const rawOriginalUri =
     photo?.thumbnailPath || photo?.localPath || 'https://images.unsplash.com/photo-1542038784456-1ea8e935640e?w=800';
-  const [previewUri, setPreviewUri] = useState<string>(rawOriginalUri);
+  const [resolvedSourceUri, setResolvedSourceUri] = useState<string>(rawOriginalUri);
+  const [canvasLayout, setCanvasLayout] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
   const [activeCategory, setActiveCategory] = useState<MainCategory>('LIGHT');
   const [activeToolKey, setActiveToolKey] = useState<keyof ColorGradingAdjustments>('exposure');
@@ -94,6 +98,30 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
   const [isApplyActionSheetVisible, setIsApplyActionSheetVisible] = useState(false);
   const [isTransferring, setIsTransferring] = useState(false);
 
+  // Skia image source for GPU canvas
+  const skiaImage = useImage(resolvedSourceUri);
+
+  useEffect(() => {
+    let isMounted = true;
+    if (photo) {
+      imageExportManager
+        .resolveDecodeSource(photo)
+        .then((path) => {
+          if (isMounted) {
+            setResolvedSourceUri('file://' + path);
+          }
+        })
+        .catch(() => {
+          if (isMounted) {
+            setResolvedSourceUri(rawOriginalUri);
+          }
+        });
+    }
+    return () => {
+      isMounted = false;
+    };
+  }, [photo, rawOriginalUri]);
+
   useEffect(() => {
     const unsub = presetManager.subscribe(() => {
       setPresets(presetManager.getAllPresets());
@@ -101,47 +129,16 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
     return unsub;
   }, []);
 
-  // Real-time live photo color preview: re-render graded raster when preset or slider adjustments change
-  useEffect(() => {
-    if (!photo) return;
-    try {
-      const graded = photoStorageManager.generateGradedPhoto(
-        photo.fileName,
-        photo.isRaw,
-        photo.rawFormat,
-        adjustments,
-        360,
-        240
-      );
-      setPreviewUri(graded);
-    } catch {
-      // Fallback
-    }
-  }, [photo, adjustments]);
-
   const handleSelectPreset = (preset: PhotoPreset) => {
     setSelectedPreset(preset);
-    const newAdj = { ...preset.adjustments };
-    setAdjustments(newAdj);
-    if (photo) {
-      const graded = photoStorageManager.generateGradedPhoto(
-        photo.fileName,
-        photo.isRaw,
-        photo.rawFormat,
-        newAdj,
-        360,
-        240
-      );
-      setPreviewUri(graded);
-    }
+    setAdjustments({ ...preset.adjustments });
   };
 
   const handleAdjustmentChange = (key: keyof ColorGradingAdjustments, value: number) => {
-    const nextAdj = {
-      ...adjustments,
+    setAdjustments((prev) => ({
+      ...prev,
       [key]: value,
-    };
-    setAdjustments(nextAdj);
+    }));
   };
 
   const stepActiveValue = (delta: number) => {
@@ -157,55 +154,36 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
   };
 
   const handleResetAll = () => {
-    const neutral = { ...DEFAULT_ADJUSTMENTS };
-    setAdjustments(neutral);
+    setAdjustments({ ...DEFAULT_ADJUSTMENTS });
     setSelectedPreset(BUILT_IN_PRESETS[0]);
-    if (photo) {
-      const graded = photoStorageManager.generateGradedPhoto(
-        photo.fileName,
-        photo.isRaw,
-        photo.rawFormat,
-        neutral,
-        360,
-        240
-      );
-      setPreviewUri(graded);
-    }
   };
 
   const handleTransfer = async (choice: TransferChoice) => {
     setIsTransferring(true);
     try {
       if (photo) {
-        // Generate high-resolution final graded photo with exact applied color adjustments
-        const finalGradedUri = photoStorageManager.generateGradedPhoto(
-          photo.fileName,
-          photo.isRaw,
-          photo.rawFormat,
-          adjustments,
-          480,
-          320
-        );
-
         if (choice === 'RAW_ORIGINAL') {
           await uploadQueueManager.enqueuePhoto(photo);
         } else if (choice === 'GRADED_PRESET') {
-          // Permanently apply edits directly to the photo
-          await photoRepo.updatePhotoThumbnail(photo.id, finalGradedUri);
+          // Render real full-res graded JPEG
+          const exportRes = await imageExportManager.exportGraded(photo, {
+            ...selectedPreset,
+            adjustments,
+          });
 
-          const gradedFileName = photo.fileName.replace(/\.[^/.]+$/, '') + `_graded_${selectedPreset.name.replace(/\s+/g, '')}.jpg`;
-          const gradedPhoto: Photo = {
+          await uploadQueueManager.enqueuePhoto({
             ...photo,
-            fileName: gradedFileName,
-            thumbnailPath: finalGradedUri,
+            id: photo.id + '_graded',
+            fileName: photo.fileName.replace(/\.[^/.]+$/, '') + `_${selectedPreset.name.replace(/\s+/g, '')}.jpg`,
+            localPath: exportRes.gradedPath,
+            thumbnailPath: exportRes.gradedPath,
+            fileSize: exportRes.fileSize,
             mimeType: 'image/jpeg',
             isRaw: false,
-            rawFormat: 'JPEG',
-          };
-          await uploadQueueManager.enqueuePhoto(gradedPhoto);
+          });
         } else if (choice === 'EXPORT_SIDECAR') {
-          const xmpContent = ColorGradingEngine.exportToXmp(adjustments, selectedPreset.name);
-          const cubeContent = ColorGradingEngine.exportToCubeLut(adjustments, `${photo.fileName}_Grade`);
+          ColorGradingEngine.exportToXmp(adjustments, selectedPreset.name);
+          ColorGradingEngine.exportToCubeLut(adjustments, `${photo.fileName}_Grade`);
           Alert.alert(
             'Non-Destructive Profiles Exported',
             `Created sidecar profiles for ${photo.fileName}:\n• Adobe Lightroom (.XMP)\n• DaVinci Resolve (.CUBE 3D LUT)\n\nOriginal RAW photo is preserved uncompressed.`
@@ -213,19 +191,22 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
         } else {
           // BOTH RAW and Graded
           await uploadQueueManager.enqueuePhoto(photo);
-          await photoRepo.updatePhotoThumbnail(photo.id, finalGradedUri);
 
-          const gradedFileName = photo.fileName.replace(/\.[^/.]+$/, '') + `_graded.jpg`;
-          const gradedPhoto: Photo = {
+          const exportRes = await imageExportManager.exportGraded(photo, {
+            ...selectedPreset,
+            adjustments,
+          });
+
+          await uploadQueueManager.enqueuePhoto({
             ...photo,
             id: photo.id + '_graded',
-            fileName: gradedFileName,
-            thumbnailPath: finalGradedUri,
+            fileName: photo.fileName.replace(/\.[^/.]+$/, '') + `_graded.jpg`,
+            localPath: exportRes.gradedPath,
+            thumbnailPath: exportRes.gradedPath,
+            fileSize: exportRes.fileSize,
             mimeType: 'image/jpeg',
             isRaw: false,
-            rawFormat: 'JPEG',
-          };
-          await uploadQueueManager.enqueuePhoto(gradedPhoto);
+          });
         }
       }
 
@@ -236,65 +217,33 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
       if (onBack) {
         onBack();
       }
+    } catch (err: any) {
+      Alert.alert('Export Failed', err.message || 'Failed to export graded photo');
     } finally {
       setIsTransferring(false);
     }
   };
 
-  const activePhotoUri = isComparingOriginal ? rawOriginalUri : previewUri;
-
   const activeTool = ALL_TOOLS.find((t) => t.key === activeToolKey) || ALL_TOOLS[0];
   const activeValue = adjustments[activeToolKey];
   const isToolModified = activeValue !== 0;
 
-  // Real-time Visual Color Grade responsive overlays
-  const isGraded = !isComparingOriginal && Object.values(adjustments).some((val) => val !== 0);
+  // Real-time GPU Shader Uniforms (Step 1)
+  const currentUniforms = useMemo(() => {
+    const w = canvasLayout.width || 1600;
+    const h = canvasLayout.height || 1066;
 
-  const getExposureOverlay = () => {
-    if (!isGraded || adjustments.exposure === 0) return 'transparent';
-    if (adjustments.exposure > 0) {
-      const alpha = Math.min(0.35, (adjustments.exposure / 100) * 0.35);
-      return `rgba(255, 255, 255, ${alpha})`;
-    } else {
-      const alpha = Math.min(0.45, (Math.abs(adjustments.exposure) / 100) * 0.45);
-      return `rgba(0, 0, 0, ${alpha})`;
+    if (isComparingOriginal) {
+      return ColorGradingEngine.buildNeutralUniforms(w, h);
     }
-  };
-
-  const getWhitebalanceOverlay = () => {
-    if (!isGraded) return 'transparent';
-    if (adjustments.temperature > 5) {
-      const alpha = Math.min(0.25, (adjustments.temperature / 100) * 0.25);
-      return `rgba(255, 160, 20, ${alpha})`;
-    } else if (adjustments.temperature < -5) {
-      const alpha = Math.min(0.25, (Math.abs(adjustments.temperature) / 100) * 0.25);
-      return `rgba(20, 160, 255, ${alpha})`;
-    }
-    return 'transparent';
-  };
-
-  const getTintOverlay = () => {
-    if (!isGraded) return 'transparent';
-    if (adjustments.tint > 5) {
-      const alpha = Math.min(0.2, (adjustments.tint / 100) * 0.2);
-      return `rgba(255, 30, 150, ${alpha})`;
-    } else if (adjustments.tint < -5) {
-      const alpha = Math.min(0.2, (Math.abs(adjustments.tint) / 100) * 0.2);
-      return `rgba(30, 230, 90, ${alpha})`;
-    }
-    return 'transparent';
-  };
-
-  const getFadeOverlay = () => {
-    if (!isGraded || adjustments.fade <= 0) return 'transparent';
-    const alpha = Math.min(0.25, (adjustments.fade / 100) * 0.25);
-    return `rgba(50, 50, 60, ${alpha})`;
-  };
-
-  const getVignetteBorder = () => {
-    if (!isGraded || adjustments.vignette <= 0) return 0;
-    return Math.round((adjustments.vignette / 100) * 28);
-  };
+    return ColorGradingEngine.buildUniforms(adjustments, {
+      hasLut: !!(selectedPreset.lutPath && selectedPreset.lutSize),
+      lutSize: selectedPreset.lutSize || 0,
+      lutStrength: 1.0,
+      width: w,
+      height: h,
+    });
+  }, [adjustments, isComparingOriginal, selectedPreset, canvasLayout]);
 
   // Tools in the active category
   const categoryTools = ALL_TOOLS.filter((t) => t.category === activeCategory);
@@ -325,45 +274,37 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
         </TouchableOpacity>
       </View>
 
-      {/* 1. Top Canvas (flex-1 / ~60% height): Pinned, centered image */}
+      {/* 1. Top Canvas (flex-1 / ~60% height): Pinned, GPU-rendered Skia viewport */}
       <View style={styles.topCanvas}>
-        <View style={styles.imagePinnedContainer}>
-          <Image source={{ uri: activePhotoUri }} style={styles.pinnedImage} resizeMode="contain" />
-
-          {/* Real-time Visual Grading Overlays */}
-          {isGraded ? (
-            <>
-              <View
-                style={[StyleSheet.absoluteFillObject, { backgroundColor: getExposureOverlay() }]}
-                pointerEvents="none"
-              />
-              <View
-                style={[StyleSheet.absoluteFillObject, { backgroundColor: getWhitebalanceOverlay() }]}
-                pointerEvents="none"
-              />
-              <View
-                style={[StyleSheet.absoluteFillObject, { backgroundColor: getTintOverlay() }]}
-                pointerEvents="none"
-              />
-              <View
-                style={[StyleSheet.absoluteFillObject, { backgroundColor: getFadeOverlay() }]}
-                pointerEvents="none"
-              />
-              {adjustments.vignette > 0 ? (
-                <View
-                  style={[
-                    StyleSheet.absoluteFillObject,
-                    {
-                      borderWidth: getVignetteBorder(),
-                      borderColor: 'rgba(0, 0, 0, 0.75)',
-                      borderRadius: 12,
-                    },
-                  ]}
-                  pointerEvents="none"
-                />
-              ) : null}
-            </>
-          ) : null}
+        <View
+          style={styles.imagePinnedContainer}
+          onLayout={(e) => {
+            const { width, height } = e.nativeEvent.layout;
+            if (width > 0 && height > 0) {
+              setCanvasLayout({ width, height });
+            }
+          }}
+        >
+          {skiaImage && canvasLayout.width > 0 ? (
+            <Canvas style={{ width: canvasLayout.width, height: canvasLayout.height }}>
+              <Rect x={0} y={0} width={canvasLayout.width} height={canvasLayout.height}>
+                <Shader source={getGradingRuntimeEffect()} uniforms={currentUniforms}>
+                  <ImageShader
+                    image={skiaImage}
+                    fit="contain"
+                    rect={{ x: 0, y: 0, width: canvasLayout.width, height: canvasLayout.height }}
+                  />
+                  <ImageShader image={skiaImage} />
+                </Shader>
+              </Rect>
+            </Canvas>
+          ) : (
+            <Image
+              source={{ uri: resolvedSourceUri }}
+              style={styles.pinnedImage}
+              resizeMode="contain"
+            />
+          )}
 
           {/* Live Status Pill */}
           <View style={styles.liveStatusPill}>
@@ -393,9 +334,21 @@ export const PhotoEditorScreen: React.FC<PhotoEditorScreenProps> = ({
           <View style={styles.presetStripContainer}>
             <View style={styles.presetHeaderRow}>
               <Text style={[styles.dockSubheader, { color: theme.colors.textMuted }]}>FILM & CREATIVE PRESETS</Text>
-              <TouchableOpacity onPress={() => setIsImportModalVisible(true)}>
-                <Text style={[styles.importLinkText, { color: theme.colors.primary }]}>+ Import LUT / .XMP</Text>
-              </TouchableOpacity>
+              <View style={{ flexDirection: 'row', gap: 12 }}>
+                <TouchableOpacity onPress={() => setIsImportModalVisible(true)}>
+                  <Text style={[styles.importLinkText, { color: theme.colors.primary }]}>+ Save / Import</Text>
+                </TouchableOpacity>
+                {!selectedPreset.isBuiltIn ? (
+                  <TouchableOpacity
+                    onPress={async () => {
+                      await presetManager.updatePreset(selectedPreset.id, { adjustments });
+                      Alert.alert('Preset Updated', `Saved current edits to "${selectedPreset.name}"`);
+                    }}
+                  >
+                    <Text style={[styles.importLinkText, { color: '#67C23A' }]}>Update</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
             </View>
 
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.presetScroll}>

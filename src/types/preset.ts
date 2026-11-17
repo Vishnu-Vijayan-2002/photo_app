@@ -33,8 +33,12 @@ export interface PhotoPreset {
   isBuiltIn: boolean;
   adjustments: ColorGradingAdjustments;
   previewThumbnailColor?: string;
+  lutPath?: string;
+  lutSize?: number;
+  sortOrder?: number;
   author?: string;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export type TransferChoice = 'RAW_ORIGINAL' | 'GRADED_PRESET' | 'BOTH_RAW_AND_GRADED' | 'EXPORT_SIDECAR';

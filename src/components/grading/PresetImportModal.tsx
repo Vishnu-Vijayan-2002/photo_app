@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, StyleSheet, TouchableOpacity } from 'react-native';
+import { View, Text, TextInput, StyleSheet, TouchableOpacity, NativeModules } from 'react-native';
 import { useApp } from '../../context/AppContext';
 import { Modal } from '../common/Modal';
 import { Button } from '../common/Button';
 import { ColorGradingAdjustments } from '../../types/preset';
 import { presetManager } from '../../services/preset/PresetManager';
 import { ColorGradingEngine } from '../../services/image/ColorGradingEngine';
+
+const { NativeStorageModule } = NativeModules;
 
 interface PresetImportModalProps {
   visible: boolean;
@@ -25,44 +27,79 @@ export const PresetImportModal: React.FC<PresetImportModalProps> = ({
   const [presetName, setPresetName] = useState('');
   const [xmpContent, setXmpContent] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleSaveCurrent = () => {
+  const handleSaveCurrent = async () => {
     if (!presetName.trim()) {
       setError('Please provide a preset name');
       return;
     }
 
-    const saved = presetManager.saveCustomPreset(presetName.trim(), currentAdjustments);
-    onPresetImported(saved.id);
-    setPresetName('');
-    setError(null);
-    onClose();
+    setIsSubmitting(true);
+    try {
+      const saved = await presetManager.saveCustomPreset(presetName.trim(), currentAdjustments);
+      onPresetImported(saved.id);
+      setPresetName('');
+      setError(null);
+      onClose();
+    } catch (err: any) {
+      setError('Failed to save preset: ' + (err.message || 'Error'));
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleImportXmp = () => {
+  const handleImportXmp = async () => {
     if (!xmpContent.trim()) {
-      setError('Please paste Lightroom .xmp or .cube text');
+      setError('Please paste Lightroom .xmp, .cube, or JSON text');
       return;
     }
 
+    setIsSubmitting(true);
     try {
-      let imported;
       if (xmpContent.includes('TITLE') || xmpContent.includes('LUT_3D_SIZE')) {
-        imported = ColorGradingEngine.parseCubeLut(xmpContent, presetName || 'Custom 3D LUT');
+        const { preset, rgbaData, lutSize } = ColorGradingEngine.parseCubeLut(
+          xmpContent,
+          presetName || 'Custom 3D LUT'
+        );
+
+        const lutPath = `files/luts/${preset.id}.bin`;
+        if (NativeStorageModule && typeof NativeStorageModule.writeFileBytes === 'function') {
+          let binary = '';
+          const len = rgbaData.byteLength;
+          for (let i = 0; i < len; i++) {
+            binary += String.fromCharCode(rgbaData[i]);
+          }
+          const b64 = (global as any).btoa ? (global as any).btoa(binary) : Buffer.from(binary, 'binary').toString('base64');
+          await NativeStorageModule.writeFileBytes(lutPath, b64, false);
+          preset.lutPath = lutPath;
+          preset.lutSize = lutSize;
+        }
+
+        await presetManager.addImportedPreset(preset);
+        onPresetImported(preset.id);
       } else if (xmpContent.trim().startsWith('{')) {
-        imported = ColorGradingEngine.importFromJson(xmpContent);
+        const imported = ColorGradingEngine.importFromJson(xmpContent);
+        if (presetName.trim()) imported.name = presetName.trim();
+        await presetManager.addImportedPreset(imported);
+        onPresetImported(imported.id);
       } else {
-        imported = ColorGradingEngine.parseXmpPreset(xmpContent, presetName || 'Imported XMP Preset');
+        const imported = ColorGradingEngine.parseXmpPreset(
+          xmpContent,
+          presetName || 'Imported XMP Preset'
+        );
+        await presetManager.addImportedPreset(imported);
+        onPresetImported(imported.id);
       }
 
-      presetManager.addImportedPreset(imported);
-      onPresetImported(imported.id);
       setXmpContent('');
       setPresetName('');
       setError(null);
       onClose();
     } catch (err: any) {
       setError('Failed to parse preset: ' + (err.message || 'Invalid format'));
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -111,85 +148,88 @@ export const PresetImportModal: React.FC<PresetImportModalProps> = ({
       </View>
 
       {error ? (
-        <View style={[styles.errorBox, { backgroundColor: theme.colors.errorMuted }]}>
+        <View style={[styles.errorContainer, { backgroundColor: theme.colors.error + '20' }]}>
           <Text style={[styles.errorText, { color: theme.colors.error }]}>{error}</Text>
         </View>
       ) : null}
 
       {activeTab === 'SAVE_CURRENT' ? (
-        <View style={styles.content}>
+        <View style={styles.formContainer}>
           <Text style={[styles.label, { color: theme.colors.textSecondary }]}>PRESET NAME</Text>
           <TextInput
-            placeholder="e.g. Moody Wedding Ceremony, Sunset Look"
-            placeholderTextColor={theme.colors.textMuted}
-            value={presetName}
-            onChangeText={setPresetName}
             style={[
               styles.input,
               {
-                backgroundColor: theme.colors.surfaceActive,
+                backgroundColor: theme.colors.surface,
                 color: theme.colors.textPrimary,
                 borderColor: theme.colors.border,
               },
             ]}
+            placeholder="e.g. My Studio Film Look"
+            placeholderTextColor={theme.colors.textMuted}
+            value={presetName}
+            onChangeText={setPresetName}
           />
 
-          <View style={styles.actions}>
-            <Button title="Cancel" variant="ghost" onPress={onClose} style={styles.cancelBtn} />
-            <Button
-              title="Save Preset"
-              variant="primary"
-              disabled={!presetName.trim()}
-              onPress={handleSaveCurrent}
-            />
+          <View style={styles.hintBox}>
+            <Text style={[styles.hintText, { color: theme.colors.textMuted }]}>
+              This will save your current exposure, tone curve, white balance, and film adjustments into your
+              SQLite database for permanent reuse across restarts.
+            </Text>
           </View>
+
+          <Button
+            title="Save to Library"
+            onPress={handleSaveCurrent}
+            loading={isSubmitting}
+            style={styles.actionBtn}
+          />
         </View>
       ) : (
-        <View style={styles.content}>
-          <Text style={[styles.label, { color: theme.colors.textSecondary }]}>PRESET NAME (OPTIONAL)</Text>
+        <View style={styles.formContainer}>
+          <Text style={[styles.label, { color: theme.colors.textSecondary }]}>OPTIONAL NAME</Text>
           <TextInput
-            placeholder="e.g. My Signature Film Look"
-            placeholderTextColor={theme.colors.textMuted}
-            value={presetName}
-            onChangeText={setPresetName}
             style={[
               styles.input,
               {
-                backgroundColor: theme.colors.surfaceActive,
+                backgroundColor: theme.colors.surface,
                 color: theme.colors.textPrimary,
                 borderColor: theme.colors.border,
-                marginBottom: 10,
               },
             ]}
+            placeholder="Leave blank to use profile TITLE"
+            placeholderTextColor={theme.colors.textMuted}
+            value={presetName}
+            onChangeText={setPresetName}
           />
 
-          <Text style={[styles.label, { color: theme.colors.textSecondary }]}>PASTE XMP, CUBE, OR JSON CODE</Text>
+          <Text style={[styles.label, { color: theme.colors.textSecondary, marginTop: 12 }]}>
+            PROFILE CONTENT (.XMP, .CUBE, or JSON)
+          </Text>
           <TextInput
-            placeholder="Paste Adobe Lightroom <xmp:crs...> XML, .cube LUT, or JSON preset..."
+            style={[
+              styles.textArea,
+              {
+                backgroundColor: theme.colors.surface,
+                color: theme.colors.textPrimary,
+                borderColor: theme.colors.border,
+              },
+            ]}
+            placeholder="Paste text contents from .xmp, .cube, or exported JSON..."
             placeholderTextColor={theme.colors.textMuted}
             value={xmpContent}
             onChangeText={setXmpContent}
             multiline
             numberOfLines={6}
-            style={[
-              styles.textArea,
-              {
-                backgroundColor: theme.colors.surfaceActive,
-                color: theme.colors.textPrimary,
-                borderColor: theme.colors.border,
-              },
-            ]}
+            textAlignVertical="top"
           />
 
-          <View style={styles.actions}>
-            <Button title="Cancel" variant="ghost" onPress={onClose} style={styles.cancelBtn} />
-            <Button
-              title="Import & Apply"
-              variant="primary"
-              disabled={!xmpContent.trim()}
-              onPress={handleImportXmp}
-            />
-          </View>
+          <Button
+            title="Parse & Save Preset"
+            onPress={handleImportXmp}
+            loading={isSubmitting}
+            style={styles.actionBtn}
+          />
         </View>
       )}
     </Modal>
@@ -200,62 +240,64 @@ const styles = StyleSheet.create({
   tabRow: {
     flexDirection: 'row',
     borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255,255,255,0.1)',
-    marginBottom: 14,
+    borderBottomColor: '#222',
+    marginBottom: 16,
   },
   tabItem: {
-    paddingVertical: 8,
-    marginRight: 16,
+    flex: 1,
+    paddingVertical: 10,
+    alignItems: 'center',
     borderBottomWidth: 2,
   },
   tabText: {
     fontSize: 13,
     fontWeight: '700',
   },
-  content: {
+  formContainer: {
     paddingVertical: 4,
   },
   label: {
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 0.8,
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.5,
     marginBottom: 6,
   },
   input: {
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    fontSize: 13,
-    marginBottom: 14,
+    paddingVertical: 10,
+    fontSize: 14,
   },
   textArea: {
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 10,
     fontSize: 12,
+    height: 120,
     fontFamily: 'monospace',
-    height: 110,
-    textAlignVertical: 'top',
   },
-  errorBox: {
-    padding: 8,
+  hintBox: {
+    marginVertical: 14,
+    padding: 10,
     borderRadius: 6,
-    marginBottom: 10,
+    backgroundColor: 'rgba(255, 255, 255, 0.04)',
+  },
+  hintText: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  actionBtn: {
+    marginTop: 8,
+  },
+  errorContainer: {
+    padding: 10,
+    borderRadius: 6,
+    marginBottom: 12,
   },
   errorText: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '600',
   },
-  actions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    alignItems: 'center',
-    marginTop: 16,
-  },
-  cancelBtn: {
-    marginRight: 8,
-  },
 });
-

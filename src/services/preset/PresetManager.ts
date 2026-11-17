@@ -1,10 +1,13 @@
 /**
  * AeroShutter Preset Manager Service
- * Curated built-in presets, custom user preset persistence, and transfer workflows.
+ * Curated built-in presets, custom user preset persistence in SQLite, and workflow mode state.
  */
 
 import { PhotoPreset, ColorGradingAdjustments, TransferChoice } from '../../types/preset';
 import { DEFAULT_ADJUSTMENTS } from '../image/ColorGradingEngine';
+import { presetRepo } from '../../database/presetRepository';
+
+export type WorkflowMode = 'MANUAL' | 'DIRECT_TO_CLOUD' | 'EDIT_THEN_UPLOAD';
 
 export const BUILT_IN_PRESETS: PhotoPreset[] = [
   {
@@ -15,7 +18,9 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
     isBuiltIn: true,
     adjustments: { ...DEFAULT_ADJUSTMENTS },
     previewThumbnailColor: '#606266',
+    sortOrder: 0,
     createdAt: 0,
+    updatedAt: 0,
   },
   {
     id: 'preset_portra_400',
@@ -39,7 +44,9 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
       fade: 10,
     },
     previewThumbnailColor: '#F56C6C',
+    sortOrder: 1,
     createdAt: 0,
+    updatedAt: 0,
   },
   {
     id: 'preset_cinematic_teal_orange',
@@ -63,7 +70,9 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
       fade: 5,
     },
     previewThumbnailColor: '#E6A23C',
+    sortOrder: 2,
     createdAt: 0,
+    updatedAt: 0,
   },
   {
     id: 'preset_moody_mono',
@@ -87,7 +96,9 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
       fade: 8,
     },
     previewThumbnailColor: '#303133',
+    sortOrder: 3,
     createdAt: 0,
+    updatedAt: 0,
   },
   {
     id: 'preset_nordic_crisp',
@@ -111,7 +122,9 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
       fade: 0,
     },
     previewThumbnailColor: '#409EFF',
+    sortOrder: 4,
     createdAt: 0,
+    updatedAt: 0,
   },
   {
     id: 'preset_golden_hour',
@@ -135,7 +148,9 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
       fade: 6,
     },
     previewThumbnailColor: '#FFBA00',
+    sortOrder: 5,
     createdAt: 0,
+    updatedAt: 0,
   },
   {
     id: 'preset_vintage_70s',
@@ -159,16 +174,26 @@ export const BUILT_IN_PRESETS: PhotoPreset[] = [
       fade: 32,
     },
     previewThumbnailColor: '#909399',
+    sortOrder: 6,
     createdAt: 0,
+    updatedAt: 0,
   },
 ];
 
 export class PresetManager {
   private static instance: PresetManager;
-  private customPresets: PhotoPreset[] = [];
+  private allPresets: PhotoPreset[] = [...BUILT_IN_PRESETS];
   private defaultTransferChoice: TransferChoice = 'GRADED_PRESET';
   private autoApplyPresetId: string | null = null;
+  private workflowMode: WorkflowMode = 'EDIT_THEN_UPLOAD';
   private listeners: Set<() => void> = new Set();
+  private initialized = false;
+
+  private constructor() {
+    this.init().catch((err) => {
+      console.warn('PresetManager init warning:', err);
+    });
+  }
 
   public static getInstance(): PresetManager {
     if (!PresetManager.instance) {
@@ -177,15 +202,58 @@ export class PresetManager {
     return PresetManager.instance;
   }
 
+  public async init(): Promise<void> {
+    if (this.initialized) return;
+
+    try {
+      // 1. Seed built-in presets idempotently into SQLite
+      for (const p of BUILT_IN_PRESETS) {
+        const existing = await presetRepo.getPreset(p.id);
+        if (!existing) {
+          await presetRepo.createPreset(p);
+        }
+      }
+
+      // 2. Load all presets from SQLite
+      this.allPresets = await presetRepo.listPresets();
+
+      // 3. Load persisted settings
+      const savedAutoPreset = await presetRepo.getSetting('auto_apply_preset_id');
+      if (savedAutoPreset !== null) {
+        this.autoApplyPresetId = savedAutoPreset === '' ? null : savedAutoPreset;
+      }
+
+      const savedWorkflow = await presetRepo.getSetting('workflow_mode');
+      if (
+        savedWorkflow === 'MANUAL' ||
+        savedWorkflow === 'DIRECT_TO_CLOUD' ||
+        savedWorkflow === 'EDIT_THEN_UPLOAD'
+      ) {
+        this.workflowMode = savedWorkflow;
+      }
+
+      this.initialized = true;
+      this.notify();
+    } catch (e) {
+      console.warn('PresetManager failed to initialize from DB, fallback to built-ins', e);
+    }
+  }
+
   public getAllPresets(): PhotoPreset[] {
-    return [...BUILT_IN_PRESETS, ...this.customPresets];
+    return this.allPresets;
   }
 
   public getPresetById(id: string): PhotoPreset | undefined {
-    return this.getAllPresets().find((p) => p.id === id);
+    return this.allPresets.find((p) => p.id === id);
   }
 
-  public saveCustomPreset(name: string, adjustments: ColorGradingAdjustments, description = ''): PhotoPreset {
+  public async saveCustomPreset(
+    name: string,
+    adjustments: ColorGradingAdjustments,
+    description = '',
+    lutPath?: string,
+    lutSize?: number
+  ): Promise<PhotoPreset> {
     const newPreset: PhotoPreset = {
       id: 'custom_preset_' + Date.now(),
       name,
@@ -193,28 +261,47 @@ export class PresetManager {
       description: description || 'Custom user grade',
       isBuiltIn: false,
       adjustments: { ...adjustments },
+      lutPath,
+      lutSize,
       previewThumbnailColor: adjustments.temperature > 0 ? '#E6A23C' : '#409EFF',
       createdAt: Date.now(),
+      updatedAt: Date.now(),
     };
 
-    this.customPresets.push(newPreset);
+    await presetRepo.createPreset(newPreset);
+    this.allPresets = await presetRepo.listPresets();
     this.notify();
     return newPreset;
   }
 
-  public addImportedPreset(preset: PhotoPreset): void {
-    this.customPresets.push(preset);
+  public async updatePreset(
+    id: string,
+    updates: Partial<Omit<PhotoPreset, 'id' | 'isBuiltIn' | 'createdAt'>>
+  ): Promise<boolean> {
+    const success = await presetRepo.updatePreset(id, updates);
+    if (success) {
+      this.allPresets = await presetRepo.listPresets();
+      this.notify();
+    }
+    return success;
+  }
+
+  public async addImportedPreset(preset: PhotoPreset): Promise<void> {
+    await presetRepo.createPreset(preset);
+    this.allPresets = await presetRepo.listPresets();
     this.notify();
   }
 
-  public deleteCustomPreset(id: string): boolean {
-    const idx = this.customPresets.findIndex((p) => p.id === id);
-    if (idx !== -1) {
-      this.customPresets.splice(idx, 1);
+  public async deleteCustomPreset(id: string): Promise<boolean> {
+    const success = await presetRepo.deletePreset(id);
+    if (success) {
+      if (this.autoApplyPresetId === id) {
+        await this.setAutoApplyPresetId(null);
+      }
+      this.allPresets = await presetRepo.listPresets();
       this.notify();
-      return true;
     }
-    return false;
+    return success;
   }
 
   public setDefaultTransferChoice(choice: TransferChoice): void {
@@ -225,13 +312,24 @@ export class PresetManager {
     return this.defaultTransferChoice;
   }
 
-  public setAutoApplyPresetId(presetId: string | null): void {
+  public async setAutoApplyPresetId(presetId: string | null): Promise<void> {
     this.autoApplyPresetId = presetId;
+    await presetRepo.setSetting('auto_apply_preset_id', presetId || '');
     this.notify();
   }
 
   public getAutoApplyPresetId(): string | null {
     return this.autoApplyPresetId;
+  }
+
+  public async setWorkflowMode(mode: WorkflowMode): Promise<void> {
+    this.workflowMode = mode;
+    await presetRepo.setSetting('workflow_mode', mode);
+    this.notify();
+  }
+
+  public getWorkflowMode(): WorkflowMode {
+    return this.workflowMode;
   }
 
   public subscribe(listener: () => void): () => void {
@@ -251,4 +349,3 @@ export class PresetManager {
 }
 
 export const presetManager = PresetManager.getInstance();
-

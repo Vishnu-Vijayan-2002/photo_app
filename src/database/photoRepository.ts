@@ -104,6 +104,30 @@ export class PhotoRepository {
     await db.executeSql('UPDATE photos SET thumbnail_path = ? WHERE id = ?', [thumbnailPath, id]);
   }
 
+  async updatePhoto(id: string, updates: Partial<Photo>): Promise<void> {
+    const db = dbManager.getDriver();
+    const setClauses: string[] = [];
+    const params: any[] = [];
+
+    if (updates.gradedPath !== undefined) {
+      setClauses.push('graded_path = ?');
+      params.push(updates.gradedPath);
+    }
+    if (updates.gradedPresetId !== undefined) {
+      setClauses.push('graded_preset_id = ?');
+      params.push(updates.gradedPresetId);
+    }
+    if (updates.thumbnailPath !== undefined) {
+      setClauses.push('thumbnail_path = ?');
+      params.push(updates.thumbnailPath);
+    }
+
+    if (setClauses.length > 0) {
+      params.push(id);
+      await db.executeSql(`UPDATE photos SET ${setClauses.join(', ')} WHERE id = ?`, params);
+    }
+  }
+
   async deletePhoto(id: string): Promise<void> {
     const db = dbManager.getDriver();
     await db.executeSql('DELETE FROM photos WHERE id = ?', [id]);
@@ -140,6 +164,8 @@ export class PhotoRepository {
       uploadStatus,
       uploadProgress,
       driveFileId,
+      gradedPath: row.graded_path || undefined,
+      gradedPresetId: row.graded_preset_id || undefined,
       exif: {
         make: row.exif_make,
         model: row.exif_model,

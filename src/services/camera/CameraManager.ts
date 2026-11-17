@@ -14,6 +14,9 @@ import { photoRepo } from '../../database/photoRepository';
 import { sessionRepo } from '../../database/sessionRepository';
 import { photoStorageManager } from '../storage/PhotoStorageManager';
 import { ExifParser } from '../exif/ExifParser';
+import { autoGradePipeline } from '../image/AutoGradePipeline';
+import { presetManager } from '../preset/PresetManager';
+import { uploadQueueManager } from '../queue/UploadQueueManager';
 
 export type PhotoIngestedListener = (photo: Photo) => void;
 export type CameraStatusListener = (info: CameraInfo) => void;
@@ -301,16 +304,35 @@ export class CameraManager {
       sessionId: activeSession.id,
     });
 
+    // Step 6: Serialized auto-apply default preset pipeline
+    let finalPhoto = savedPhoto;
+    try {
+      finalPhoto = await autoGradePipeline.applyAutoPreset(savedPhoto);
+    } catch (autoErr) {
+      console.warn('AutoGradePipeline warning:', autoErr);
+    }
+
+    // Step 7: Real workflow mode policy execution
+    const workflow = presetManager.getWorkflowMode();
+    if (workflow === 'DIRECT_TO_CLOUD') {
+      uploadQueueManager.enqueuePhoto(finalPhoto).catch((e) => console.warn('Direct upload enqueue error:', e));
+    } else if (workflow === 'EDIT_THEN_UPLOAD') {
+      if (finalPhoto.gradedPath) {
+        uploadQueueManager.enqueuePresetPhoto(finalPhoto).catch((e) => console.warn('Graded upload enqueue error:', e));
+      }
+    }
+    // MANUAL mode: enqueues nothing automatically (user manual upload or editor confirmation)
+
     // Notify listeners
     this.photoListeners.forEach((listener) => {
       try {
-        listener(savedPhoto);
+        listener(finalPhoto);
       } catch (e) {
         console.error('Error notifying photo listener', e);
       }
     });
 
-    return savedPhoto;
+    return finalPhoto;
   }
 
   public getCameraInfo(): CameraInfo {

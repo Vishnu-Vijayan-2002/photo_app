@@ -16,6 +16,8 @@ export interface Photo {
   height?: number;
   exif?: ExifData;
   createdAt: number;
+  gradedPath?: string;
+  gradedPresetId?: string;
   uploadStatus?: 'PENDING' | 'UPLOADING' | 'COMPLETED' | 'FAILED' | 'PAUSED';
   uploadProgress?: number; // 0-100
   driveFileId?: string;

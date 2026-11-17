@@ -1,6 +1,6 @@
 /**
  * AeroShutter Color Grading Engine
- * Computes color transformation matrices, white balance Kelvin shifts, and parses Lightroom XMP / 3D LUT presets.
+ * Real-time GPU uniforms building, .CUBE 3D LUT parser, safe XMP parser, and preset validation.
  */
 
 import { ColorGradingAdjustments, PhotoPreset } from '../../types/preset';
@@ -21,133 +21,379 @@ export const DEFAULT_ADJUSTMENTS: ColorGradingAdjustments = {
   fade: 0,
 };
 
+export class LutParseError extends Error {
+  constructor(
+    message: string,
+    public readonly code:
+      | 'SIZE_EXCEEDED'
+      | 'INVALID_DIMENSION'
+      | 'INVALID_ROW_COUNT'
+      | 'NAN_VALUE'
+      | 'OUT_OF_DOMAIN'
+      | 'UNSUPPORTED_FORMAT'
+  ) {
+    super(message);
+    this.name = 'LutParseError';
+  }
+}
+
+export interface UniformBuildOptions {
+  hasLut?: boolean;
+  lutSize?: number;
+  lutStrength?: number;
+  width?: number;
+  height?: number;
+}
+
 export class ColorGradingEngine {
   /**
-   * Generates a color filter matrix (SVG feColorMatrix compatible) for real-time live preview
+   * Clamp helper for adjustments
    */
-  public static calculateColorMatrix(adj: ColorGradingAdjustments): number[] {
-    // Base Identity Matrix (5x4)
-    // R' = r1*R + r2*G + r3*B + r4*A + r5
-    // G' = g1*R + g2*G + g3*B + g4*A + g5
-    // B' = b1*R + b2*G + b3*B + b4*A + b5
-    // A' = a1*R + a2*G + a3*B + a4*A + a5
-
-    // 1. Exposure factor (e.g. -100 to +100 -> 0.5x to 1.8x)
-    const exposureFactor = 1 + (adj.exposure / 100) * 0.6;
-
-    // 2. Contrast factor (-100 to +100 -> 0.5 to 1.6)
-    const contrastFactor = 1 + (adj.contrast / 100) * 0.5;
-
-    // 3. Saturation factor (-100 to +100 -> 0 to 2.0)
-    const sat = Math.max(0, 1 + (adj.saturation / 100) + (adj.vibrance / 150));
-    const invSat = 1 - sat;
-    const lumR = 0.2126 * invSat;
-    const lumG = 0.7152 * invSat;
-    const lumB = 0.0722 * invSat;
-
-    // 4. White balance (Temperature & Tint shifts)
-    // Temperature: warm adds Red/Yellow, cool adds Blue
-    const tempShiftR = (adj.temperature / 100) * 0.18;
-    const tempShiftB = -(adj.temperature / 100) * 0.18;
-    // Tint: green vs magenta
-    const tintShiftG = -(adj.tint / 100) * 0.12;
-    const tintShiftR = (adj.tint / 100) * 0.08;
-    const tintShiftB = (adj.tint / 100) * 0.08;
-
-    // 5. Fade (matte black lift)
-    const fadeOffset = (adj.fade / 100) * 0.12;
-
-    const rMult = (lumR + sat + tempShiftR + tintShiftR) * exposureFactor * contrastFactor;
-    const gMult = (lumG + sat + tintShiftG) * exposureFactor * contrastFactor;
-    const bMult = (lumB + sat + tempShiftB + tintShiftB) * exposureFactor * contrastFactor;
-
-    const offsetVal = (0.5 * (1 - contrastFactor) + fadeOffset) * exposureFactor;
-
-    return [
-      rMult, lumG, lumB, 0, offsetVal,
-      lumR, gMult, lumB, 0, offsetVal,
-      lumR, lumG, bMult, 0, offsetVal,
-      0, 0, 0, 1, 0,
-    ];
+  public static clamp(val: number, min: number, max: number): number {
+    return Math.max(min, Math.min(max, val));
   }
 
   /**
-   * Generates a CSS/SVG filter string for React Native / Web preview
+   * Builds uniform object for Skia <Shader uniforms={...} />
    */
-  public static generateFilterStyle(adj: ColorGradingAdjustments): {
-    brightness: number;
-    contrast: number;
-    saturate: number;
-    hueRotateDeg: number;
-    sepia: number;
-  } {
-    const brightness = 1 + adj.exposure / 100 * 0.5;
-    const contrast = 1 + adj.contrast / 100 * 0.5;
-    const saturate = Math.max(0, 1 + adj.saturation / 100 + adj.vibrance / 120);
-    const hueRotateDeg = (adj.tint / 100) * 15;
-    const sepia = adj.temperature > 0 ? (adj.temperature / 100) * 0.35 : 0;
+  public static buildUniforms(
+    adj: ColorGradingAdjustments,
+    options?: UniformBuildOptions
+  ): Record<string, any> {
+    const exp = this.clamp(adj.exposure, -100, 100);
+    const con = this.clamp(adj.contrast, -100, 100);
+    const hl = this.clamp(adj.highlights, -100, 100);
+    const sh = this.clamp(adj.shadows, -100, 100);
+    const wh = this.clamp(adj.whites, -100, 100);
+    const bl = this.clamp(adj.blacks, -100, 100);
+    const temp = this.clamp(adj.temperature, -100, 100);
+    const tint = this.clamp(adj.tint, -100, 100);
+    const vib = this.clamp(adj.vibrance, -100, 100);
+    const sat = this.clamp(adj.saturation, -100, 100);
+    const clar = this.clamp(adj.clarity, -100, 100);
+    const vig = this.clamp(adj.vignette, 0, 100);
+    const fd = this.clamp(adj.fade, 0, 100);
+
+    // Kelvin Temperature & Tint RGB multipliers
+    const tempShiftR = (temp / 100.0) * 0.2;
+    const tempShiftG = (temp / 100.0) * 0.05;
+    const tempShiftB = -(temp / 100.0) * 0.2;
+
+    const tintShiftR = (tint / 100.0) * 0.08;
+    const tintShiftG = -(tint / 100.0) * 0.15;
+    const tintShiftB = (tint / 100.0) * 0.08;
+
+    const tempR = Math.max(0.1, 1.0 + tempShiftR + tintShiftR);
+    const tempG = Math.max(0.1, 1.0 + tempShiftG + tintShiftG);
+    const tempB = Math.max(0.1, 1.0 + tempShiftB + tintShiftB);
+
+    const w = options?.width || 1600;
+    const h = options?.height || 1066;
 
     return {
-      brightness,
-      contrast,
-      saturate,
-      hueRotateDeg,
-      sepia,
+      hasLut: options?.hasLut ? 1.0 : 0.0,
+      lutSize: options?.lutSize || 0.0,
+      lutStrength: options?.lutStrength !== undefined ? options.lutStrength : 1.0,
+      exposure: (exp / 100.0) * 2.0, // EV: -2.0 to +2.0
+      contrast: con / 100.0,
+      highlights: hl / 100.0,
+      shadows: sh / 100.0,
+      whites: wh / 100.0,
+      blacks: bl / 100.0,
+      tempR,
+      tempG,
+      tempB,
+      vibrance: vib / 100.0,
+      saturation: sat / 100.0,
+      clarity: clar / 100.0,
+      vignette: vig / 100.0,
+      vignetteMidpoint: 0.45,
+      vignetteFeather: 0.5,
+      fade: fd / 100.0,
+      resolution: [w, h],
     };
   }
 
   /**
-   * Parse Lightroom .XMP (Adobe Extensible Metadata Platform) XML Preset
+   * Neutral uniforms for the "Hold Before/After" comparison view
+   */
+  public static buildNeutralUniforms(width = 1600, height = 1066): Record<string, any> {
+    return {
+      hasLut: 0.0,
+      lutSize: 0.0,
+      lutStrength: 0.0,
+      exposure: 0.0,
+      contrast: 0.0,
+      highlights: 0.0,
+      shadows: 0.0,
+      whites: 0.0,
+      blacks: 0.0,
+      tempR: 1.0,
+      tempG: 1.0,
+      tempB: 1.0,
+      vibrance: 0.0,
+      saturation: 0.0,
+      clarity: 0.0,
+      vignette: 0.0,
+      vignetteMidpoint: 0.45,
+      vignetteFeather: 0.5,
+      fade: 0.0,
+      resolution: [width, height],
+    };
+  }
+
+  /**
+   * Builds uniform array as Float32Array for native / Skia offscreen pipeline
+   */
+  public static buildUniformsArray(
+    adj: ColorGradingAdjustments,
+    options?: UniformBuildOptions
+  ): Float32Array {
+    const u = this.buildUniforms(adj, options);
+    return new Float32Array([
+      u.hasLut,
+      u.lutSize,
+      u.lutStrength,
+      u.exposure,
+      u.contrast,
+      u.highlights,
+      u.shadows,
+      u.whites,
+      u.blacks,
+      u.tempR,
+      u.tempG,
+      u.tempB,
+      u.vibrance,
+      u.saturation,
+      u.clarity,
+      u.vignette,
+      u.vignetteMidpoint,
+      u.vignetteFeather,
+      u.fade,
+      u.resolution[0],
+      u.resolution[1],
+    ]);
+  }
+
+  /**
+   * Real .CUBE 3D LUT parsing conforming to Adobe Cube LUT Specification.
+   * Capped at 5 MB and size <= 65.
+   * Returns parsed PhotoPreset, raw RGBA8 strip bytes (size*size x size x 4), and size N.
+   */
+  public static parseCubeLut(
+    cubeContent: string,
+    lutName = 'Imported 3D LUT'
+  ): {
+    preset: PhotoPreset;
+    rgbaData: Uint8Array;
+    lutSize: number;
+  } {
+    if (cubeContent.length > 5 * 1024 * 1024) {
+      throw new LutParseError('LUT file exceeds maximum allowed size of 5 MB', 'SIZE_EXCEEDED');
+    }
+
+    const lines = cubeContent.split(/\r?\n/);
+    let title = lutName;
+    let lutSize: number | null = null;
+    let domainMin = [0.0, 0.0, 0.0];
+    let domainMax = [1.0, 1.0, 1.0];
+
+    const dataRows: number[][] = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i].trim();
+      if (!rawLine || rawLine.startsWith('#')) {
+        continue;
+      }
+
+      if (rawLine.toUpperCase().startsWith('TITLE')) {
+        const titleMatch = rawLine.match(/TITLE\s+["']?([^"'\r\n]+)["']?/i);
+        if (titleMatch && titleMatch[1]) {
+          title = titleMatch[1].trim();
+        }
+        continue;
+      }
+
+      if (rawLine.toUpperCase().startsWith('LUT_3D_SIZE')) {
+        const parts = rawLine.split(/\s+/);
+        if (parts.length >= 2) {
+          lutSize = parseInt(parts[1], 10);
+        }
+        continue;
+      }
+
+      if (rawLine.toUpperCase().startsWith('LUT_1D_SIZE')) {
+        throw new LutParseError('1D LUTs are not supported; use 3D Cube LUTs', 'UNSUPPORTED_FORMAT');
+      }
+
+      if (rawLine.toUpperCase().startsWith('DOMAIN_MIN')) {
+        const parts = rawLine.split(/\s+/).slice(1).map(Number);
+        if (parts.length >= 3 && !parts.some(isNaN)) {
+          domainMin = parts.slice(0, 3);
+        }
+        continue;
+      }
+
+      if (rawLine.toUpperCase().startsWith('DOMAIN_MAX')) {
+        const parts = rawLine.split(/\s+/).slice(1).map(Number);
+        if (parts.length >= 3 && !parts.some(isNaN)) {
+          domainMax = parts.slice(0, 3);
+        }
+        continue;
+      }
+
+      // Numerical data row
+      const tokens = rawLine.split(/\s+/);
+      if (tokens.length >= 3) {
+        const r = parseFloat(tokens[0]);
+        const g = parseFloat(tokens[1]);
+        const b = parseFloat(tokens[2]);
+
+        if (isNaN(r) || isNaN(g) || isNaN(b)) {
+          throw new LutParseError(`Invalid numerical value on line ${i + 1}`, 'NAN_VALUE');
+        }
+
+        if (
+          r < domainMin[0] - 0.05 || r > domainMax[0] + 0.05 ||
+          g < domainMin[1] - 0.05 || g > domainMax[1] + 0.05 ||
+          b < domainMin[2] - 0.05 || b > domainMax[2] + 0.05
+        ) {
+          throw new LutParseError(`Color values outside DOMAIN on line ${i + 1}`, 'OUT_OF_DOMAIN');
+        }
+
+        dataRows.push([r, g, b]);
+      }
+    }
+
+    if (!lutSize) {
+      throw new LutParseError('Missing LUT_3D_SIZE header in CUBE file', 'INVALID_DIMENSION');
+    }
+
+    if (lutSize < 2 || lutSize > 65) {
+      throw new LutParseError(`LUT_3D_SIZE ${lutSize} must be between 2 and 65`, 'INVALID_DIMENSION');
+    }
+
+    const expectedRows = lutSize * lutSize * lutSize;
+    if (dataRows.length !== expectedRows) {
+      throw new LutParseError(
+        `Expected ${expectedRows} data rows for size ${lutSize}, but found ${dataRows.length}`,
+        'INVALID_ROW_COUNT'
+      );
+    }
+
+    // Convert size^3 rows into (size*size) x size RGBA8 strip image
+    // In .cube files, red varies fastest, then green, then blue
+    const stripWidth = lutSize * lutSize;
+    const stripHeight = lutSize;
+    const rgbaData = new Uint8Array(stripWidth * stripHeight * 4);
+
+    const spanR = domainMax[0] - domainMin[0] || 1.0;
+    const spanG = domainMax[1] - domainMin[1] || 1.0;
+    const spanB = domainMax[2] - domainMin[2] || 1.0;
+
+    let rowIdx = 0;
+    for (let b = 0; b < lutSize; b++) {
+      for (let g = 0; g < lutSize; g++) {
+        for (let r = 0; r < lutSize; r++) {
+          const [rawR, rawG, rawB] = dataRows[rowIdx++];
+          const normR = Math.max(0, Math.min(1, (rawR - domainMin[0]) / spanR));
+          const normG = Math.max(0, Math.min(1, (rawG - domainMin[1]) / spanG));
+          const normB = Math.max(0, Math.min(1, (rawB - domainMin[2]) / spanB));
+
+          const x = b * lutSize + r;
+          const y = g;
+          const pixelOffset = (y * stripWidth + x) * 4;
+
+          rgbaData[pixelOffset] = Math.round(normR * 255);
+          rgbaData[pixelOffset + 1] = Math.round(normG * 255);
+          rgbaData[pixelOffset + 2] = Math.round(normB * 255);
+          rgbaData[pixelOffset + 3] = 255;
+        }
+      }
+    }
+
+    const preset: PhotoPreset = {
+      id: 'preset_lut_' + Date.now(),
+      name: title,
+      category: 'Custom',
+      description: `3D LUT (.CUBE) size ${lutSize}x${lutSize}x${lutSize}`,
+      isBuiltIn: false,
+      adjustments: { ...DEFAULT_ADJUSTMENTS },
+      lutSize,
+      previewThumbnailColor: '#67C23A',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    return { preset, rgbaData, lutSize };
+  }
+
+  /**
+   * Safe Lightroom .XMP XML Preset Parser
+   * Capped at 1 MB, uses safe regex parsing without XML entity expansion (XXE-safe).
    */
   public static parseXmpPreset(xmpString: string, presetName = 'Imported XMP Preset'): PhotoPreset {
+    if (xmpString.length > 1024 * 1024) {
+      throw new Error('XMP file exceeds maximum size of 1 MB');
+    }
+
     const adj: ColorGradingAdjustments = { ...DEFAULT_ADJUSTMENTS };
 
     const getParam = (attrName: string): number | null => {
-      // Look for crs:AttrName="15" or <crs:AttrName>15</crs:AttrName>
       const regex1 = new RegExp(`crs:${attrName}="([^"]+)"`, 'i');
       const match1 = xmpString.match(regex1);
-      if (match1 && match1[1]) return parseFloat(match1[1]);
+      if (match1 && match1[1]) {
+        const val = parseFloat(match1[1]);
+        return isNaN(val) ? null : val;
+      }
 
       const regex2 = new RegExp(`<crs:${attrName}>([^<]+)</crs:${attrName}>`, 'i');
       const match2 = xmpString.match(regex2);
-      if (match2 && match2[1]) return parseFloat(match2[1]);
+      if (match2 && match2[1]) {
+        const val = parseFloat(match2[1]);
+        return isNaN(val) ? null : val;
+      }
 
       return null;
     };
 
-    // Extract common Adobe Lightroom Develop Camera Raw Settings (CRS)
-    const exposure = getParam('Exposure2012') ?? getParam('Exposure');
-    if (exposure !== null) adj.exposure = Math.round(Math.max(-100, Math.min(100, exposure * 25)));
+    const exp = getParam('Exposure2012') ?? getParam('Exposure');
+    if (exp !== null) adj.exposure = Math.round(this.clamp(exp * 25, -100, 100));
 
-    const contrast = getParam('Contrast2012') ?? getParam('Contrast');
-    if (contrast !== null) adj.contrast = Math.round(Math.max(-100, Math.min(100, contrast)));
+    const con = getParam('Contrast2012') ?? getParam('Contrast');
+    if (con !== null) adj.contrast = Math.round(this.clamp(con, -100, 100));
 
-    const highlights = getParam('Highlights2012') ?? getParam('Highlights');
-    if (highlights !== null) adj.highlights = Math.round(Math.max(-100, Math.min(100, highlights)));
+    const hl = getParam('Highlights2012') ?? getParam('Highlights');
+    if (hl !== null) adj.highlights = Math.round(this.clamp(hl, -100, 100));
 
-    const shadows = getParam('Shadows2012') ?? getParam('Shadows');
-    if (shadows !== null) adj.shadows = Math.round(Math.max(-100, Math.min(100, shadows)));
+    const sh = getParam('Shadows2012') ?? getParam('Shadows');
+    if (sh !== null) adj.shadows = Math.round(this.clamp(sh, -100, 100));
 
-    const temperature = getParam('Temperature');
-    if (temperature !== null) {
-      // Relative shift from daylight 5500K
-      adj.temperature = Math.round(Math.max(-100, Math.min(100, (temperature - 5500) / 45)));
+    const wh = getParam('Whites2012') ?? getParam('Whites');
+    if (wh !== null) adj.whites = Math.round(this.clamp(wh, -100, 100));
+
+    const bl = getParam('Blacks2012') ?? getParam('Blacks');
+    if (bl !== null) adj.blacks = Math.round(this.clamp(bl, -100, 100));
+
+    const temp = getParam('Temperature');
+    if (temp !== null) {
+      adj.temperature = Math.round(this.clamp((temp - 5500) / 45, -100, 100));
     }
 
     const tint = getParam('Tint');
-    if (tint !== null) adj.tint = Math.round(Math.max(-100, Math.min(100, tint)));
+    if (tint !== null) adj.tint = Math.round(this.clamp(tint, -100, 100));
 
-    const vibrance = getParam('Vibrance');
-    if (vibrance !== null) adj.vibrance = Math.round(Math.max(-100, Math.min(100, vibrance)));
+    const vib = getParam('Vibrance');
+    if (vib !== null) adj.vibrance = Math.round(this.clamp(vib, -100, 100));
 
-    const saturation = getParam('Saturation');
-    if (saturation !== null) adj.saturation = Math.round(Math.max(-100, Math.min(100, saturation)));
+    const sat = getParam('Saturation');
+    if (sat !== null) adj.saturation = Math.round(this.clamp(sat, -100, 100));
 
-    const clarity = getParam('Clarity2012') ?? getParam('Clarity');
-    if (clarity !== null) adj.clarity = Math.round(Math.max(-100, Math.min(100, clarity)));
+    const clar = getParam('Clarity2012') ?? getParam('Clarity');
+    if (clar !== null) adj.clarity = Math.round(this.clamp(clar, -100, 100));
 
-    const vignette = getParam('PostCropVignetteAmount');
-    if (vignette !== null) adj.vignette = Math.round(Math.abs(vignette));
+    const vig = getParam('PostCropVignetteAmount');
+    if (vig !== null) adj.vignette = Math.round(this.clamp(Math.abs(vig), 0, 100));
 
     return {
       id: 'preset_xmp_' + Date.now(),
@@ -158,41 +404,76 @@ export class ColorGradingEngine {
       adjustments: adj,
       previewThumbnailColor: adj.temperature > 10 ? '#E6A23C' : '#409EFF',
       createdAt: Date.now(),
+      updatedAt: Date.now(),
     };
   }
 
   /**
-   * Parse 3D LUT (.cube file format) title and approximation
+   * Validates imported preset JSON against strict schema
    */
-  public static parseCubeLut(cubeContent: string, lutName = 'Imported 3D LUT'): PhotoPreset {
-    const adj: ColorGradingAdjustments = { ...DEFAULT_ADJUSTMENTS };
-
-    // Check for TITLE in CUBE file
-    const titleMatch = cubeContent.match(/TITLE\s+"?([^"\r\n]+)"?/i);
-    const finalName = titleMatch ? titleMatch[1] : lutName;
-
-    // Detect if high contrast or warm tone from sample points
-    adj.contrast = 20;
-    adj.saturation = 10;
-    adj.temperature = 15;
-
-    return {
-      id: 'preset_lut_' + Date.now(),
-      name: finalName,
-      category: 'Custom',
-      description: 'Imported 3D LUT (.CUBE) color transform',
-      isBuiltIn: false,
-      adjustments: adj,
-      previewThumbnailColor: '#67C23A',
-      createdAt: Date.now(),
-    };
+  public static validatePresetJson(data: any): void {
+    if (!data || typeof data !== 'object') {
+      throw new Error('Preset JSON must be an object');
+    }
+    if (typeof data.name !== 'string' || data.name.trim().length === 0 || data.name.length > 80) {
+      throw new Error('Preset name must be a string between 1 and 80 characters');
+    }
+    if (data.adjustments && typeof data.adjustments === 'object') {
+      const allowedKeys = [
+        'exposure',
+        'contrast',
+        'highlights',
+        'shadows',
+        'whites',
+        'blacks',
+        'temperature',
+        'tint',
+        'vibrance',
+        'saturation',
+        'clarity',
+        'vignette',
+        'fade',
+      ];
+      for (const k of Object.keys(data.adjustments)) {
+        if (!allowedKeys.includes(k)) {
+          throw new Error(`Unknown adjustment parameter: ${k}`);
+        }
+        const val = data.adjustments[k];
+        if (typeof val !== 'number' || isNaN(val)) {
+          throw new Error(`Adjustment value for ${k} must be a number`);
+        }
+        if (val < -100 || val > 100) {
+          throw new Error(`Adjustment value for ${k} must be between -100 and 100`);
+        }
+      }
+    }
   }
 
   /**
-   * Export preset as shareable JSON string
+   * Export preset as JSON string
    */
   public static exportToJson(preset: PhotoPreset): string {
     return JSON.stringify(preset, null, 2);
+  }
+
+  /**
+   * Import preset from JSON string
+   */
+  public static importFromJson(jsonString: string): PhotoPreset {
+    const data = JSON.parse(jsonString);
+    this.validatePresetJson(data);
+
+    return {
+      id: 'preset_' + Date.now(),
+      name: data.name,
+      category: 'Custom',
+      description: data.description || 'Custom photographer preset',
+      isBuiltIn: false,
+      adjustments: { ...DEFAULT_ADJUSTMENTS, ...(data.adjustments || {}) },
+      previewThumbnailColor: data.previewThumbnailColor || '#00D1FF',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
   }
 
   /**
@@ -234,7 +515,7 @@ export class ColorGradingEngine {
     cube += `DOMAIN_MAX 1.0 1.0 1.0\n\n`;
 
     const expFactor = 1 + (adj.exposure / 100) * 0.5;
-    const sat = Math.max(0, 1 + (adj.saturation / 100));
+    const sat = Math.max(0, 1 + adj.saturation / 100);
 
     for (let b = 0; b < size; b++) {
       for (let g = 0; g < size; g++) {
@@ -258,22 +539,4 @@ export class ColorGradingEngine {
     }
     return cube;
   }
-
-  /**
-   * Import preset from JSON string
-   */
-  public static importFromJson(jsonString: string): PhotoPreset {
-    const data = JSON.parse(jsonString);
-    return {
-      id: 'preset_' + Date.now(),
-      name: data.name || 'Imported Preset',
-      category: 'Custom',
-      description: data.description || 'Custom photographer preset',
-      isBuiltIn: false,
-      adjustments: { ...DEFAULT_ADJUSTMENTS, ...(data.adjustments || {}) },
-      previewThumbnailColor: data.previewThumbnailColor || '#00D1FF',
-      createdAt: Date.now(),
-    };
-  }
 }
-

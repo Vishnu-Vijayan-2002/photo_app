@@ -2,7 +2,7 @@
  * AeroShutter SQLite Database Schema
  */
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const CREATE_TABLE_SESSIONS = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS photos (
   exif_iso INTEGER,
   exif_captured_at INTEGER,
   created_at INTEGER NOT NULL,
+  graded_path TEXT,
+  graded_preset_id TEXT,
   FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 `;
@@ -67,11 +69,34 @@ CREATE TABLE IF NOT EXISTS upload_queue (
 );
 `;
 
+export const CREATE_TABLE_PRESETS = `
+CREATE TABLE IF NOT EXISTS presets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT,
+  description TEXT,
+  adjustments_json TEXT NOT NULL,
+  lut_path TEXT,
+  lut_size INTEGER,
+  is_builtin INTEGER DEFAULT 0,
+  sort_order INTEGER DEFAULT 0,
+  created_at INTEGER,
+  updated_at INTEGER
+);
+`;
+
+export const CREATE_TABLE_APP_SETTINGS = `
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+`;
+
 export const CREATE_INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_photos_session ON photos(session_id);',
   'CREATE INDEX IF NOT EXISTS idx_photos_created_at ON photos(created_at DESC);',
   'CREATE INDEX IF NOT EXISTS idx_queue_status ON upload_queue(status);',
   'CREATE INDEX IF NOT EXISTS idx_queue_photo_id ON upload_queue(photo_id);',
   'CREATE INDEX IF NOT EXISTS idx_queue_session_id ON upload_queue(session_id);',
+  'CREATE INDEX IF NOT EXISTS idx_presets_category ON presets(category);',
 ];
-
