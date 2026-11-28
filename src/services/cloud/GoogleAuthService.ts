@@ -23,6 +23,7 @@ export class GoogleAuthService {
   // Least-privilege security scope: app only accesses files it creates, avoiding broad Drive scan access
   public static readonly DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email openid';
   public static readonly REDIRECT_URI = 'com.aeroshutter://oauth2redirect';
+  public static readonly CLIENT_ID = '939641947148-fri6s0656fg5gada0jdklr0pbbtopc3k.apps.googleusercontent.com';
 
   public static getInstance(): GoogleAuthService {
     if (!GoogleAuthService.instance) {
@@ -231,7 +232,7 @@ export class GoogleAuthService {
    * Start Google OAuth2 PKCE Authorization Flow in system browser
    */
   public async startGoogleOAuth(clientId?: string): Promise<void> {
-    const effectiveClientId = clientId || '1035760824982-tetherflow.apps.googleusercontent.com';
+    const effectiveClientId = clientId || GoogleAuthService.CLIENT_ID;
     const { verifier, challenge } = this.generatePkcePair();
 
     await persistentStorage.setSecureItem('oauth_code_verifier', verifier);
@@ -279,7 +280,7 @@ export class GoogleAuthService {
     }
 
     const verifier = (await persistentStorage.getSecureItem('oauth_code_verifier')) || '';
-    const clientId = (await persistentStorage.getSecureItem('oauth_client_id')) || '';
+    const clientId = (await persistentStorage.getSecureItem('oauth_client_id')) || GoogleAuthService.CLIENT_ID;
 
     // Exchange code at token endpoint
     const tokenRes = await fetch(GoogleAuthService.GOOGLE_TOKEN_ENDPOINT, {
@@ -322,7 +323,7 @@ export class GoogleAuthService {
           throw new Error('No refresh token available. User must re-authenticate.');
         }
 
-        const clientId = (await persistentStorage.getSecureItem('oauth_client_id')) || '';
+        const clientId = (await persistentStorage.getSecureItem('oauth_client_id')) || GoogleAuthService.CLIENT_ID;
 
         const res = await fetch(GoogleAuthService.GOOGLE_TOKEN_ENDPOINT, {
           method: 'POST',
