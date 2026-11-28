@@ -24,6 +24,8 @@ interface UploadContextType {
   retryTask: (taskId: string) => Promise<void>;
   account: GoogleDriveAccount | null;
   connectAccountWithToken: (token: string, refreshToken?: string) => Promise<GoogleDriveAccount>;
+  startGoogleOAuth: (clientId?: string) => Promise<void>;
+  refreshStorageQuota: () => Promise<void>;
   signOutAccount: () => Promise<void>;
 }
 
@@ -110,6 +112,14 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return await googleAuthService.connectWithToken(token, refreshToken);
   };
 
+  const startGoogleOAuth = async (clientId?: string): Promise<void> => {
+    await googleAuthService.startGoogleOAuth(clientId);
+  };
+
+  const refreshStorageQuota = async (): Promise<void> => {
+    await googleAuthService.refreshStorageQuota();
+  };
+
   const signOutAccount = async (): Promise<void> => {
     await googleAuthService.signOut();
   };
@@ -129,6 +139,8 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         retryTask,
         account,
         connectAccountWithToken,
+        startGoogleOAuth,
+        refreshStorageQuota,
         signOutAccount,
       }}
     >

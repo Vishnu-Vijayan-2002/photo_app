@@ -80,13 +80,10 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                 val base64Data = if (params.hasKey("base64Data")) params.getString("base64Data") else null
                 val mimeType = if (params.hasKey("mimeType")) params.getString("mimeType") ?: "image/jpeg" else "image/jpeg"
                 val taskId = if (params.hasKey("taskId")) params.getString("taskId") else ""
-
-                val url = URL(uploadUrl)
-                val connection = url.openConnection() as HttpURLConnection
-                connection.requestMethod = "PUT"
-                connection.doOutput = true
-                connection.setConnectTimeout(45000)
-                connection.setReadTimeout(90000)
+                val isChunk = params.hasKey("offset") && params.hasKey("chunkLength")
+                val offset = if (params.hasKey("offset")) params.getDouble("offset").toLong() else 0L
+                val chunkLength = if (params.hasKey("chunkLength")) params.getDouble("chunkLength").toLong() else -1L
+                val expectedTotal = if (params.hasKey("totalBytes")) params.getDouble("totalBytes").toLong() else -1L
 
                 // Check if file exists on disk
                 var file: File? = null
@@ -98,26 +95,51 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
 
-                val totalBytes: Long
+                if (file == null && base64Data.isNullOrEmpty()) {
+                    promise.reject("FILE_NOT_FOUND", "Local photo file does not exist: $filePath")
+                    return@Thread
+                }
+
+                val totalFileSize: Long = if (expectedTotal > 0) expectedTotal else file?.length() ?: 0L
+                val bytesToStream: Long
                 val inputStream: InputStream
 
                 if (file != null) {
-                    totalBytes = file.length()
-                    inputStream = FileInputStream(file)
-                } else if (!base64Data.isNullOrEmpty()) {
-                    val rawBytes = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT)
-                    totalBytes = rawBytes.size.toLong()
-                    inputStream = ByteArrayInputStream(rawBytes)
+                    if (isChunk && chunkLength > 0) {
+                        val actualChunk = Math.min(chunkLength, totalFileSize - offset)
+                        bytesToStream = actualChunk
+                        val raf = RandomAccessFile(file, "r")
+                        raf.seek(offset)
+                        val chunkBytes = ByteArray(actualChunk.toInt())
+                        raf.readFully(chunkBytes)
+                        raf.close()
+                        inputStream = ByteArrayInputStream(chunkBytes)
+                    } else {
+                        bytesToStream = file.length()
+                        inputStream = FileInputStream(file)
+                    }
                 } else {
-                    // Fallback minimal 1KB buffer
-                    val dummy = ByteArray(1024)
-                    totalBytes = dummy.size.toLong()
-                    inputStream = ByteArrayInputStream(dummy)
+                    val rawBytes = android.util.Base64.decode(base64Data, android.util.Base64.DEFAULT)
+                    bytesToStream = rawBytes.size.toLong()
+                    inputStream = ByteArrayInputStream(rawBytes)
                 }
 
+                val url = URL(uploadUrl)
+                val connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "PUT"
+                connection.doOutput = true
+                connection.setConnectTimeout(45000)
+                connection.setReadTimeout(90000)
+
                 connection.setRequestProperty("Content-Type", mimeType)
-                connection.setRequestProperty("Content-Length", totalBytes.toString())
-                connection.setFixedLengthStreamingMode(totalBytes)
+                connection.setRequestProperty("Content-Length", bytesToStream.toString())
+
+                if (isChunk && chunkLength > 0 && totalFileSize > 0) {
+                    val rangeEnd = offset + bytesToStream - 1
+                    connection.setRequestProperty("Content-Range", "bytes $offset-$rangeEnd/$totalFileSize")
+                }
+
+                connection.setFixedLengthStreamingMode(bytesToStream)
 
                 val outputStream = connection.outputStream
                 val buffer = ByteArray(64 * 1024)
@@ -130,13 +152,14 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                     uploadedBytes += bytesRead
 
                     val now = System.currentTimeMillis()
-                    if (now - lastProgressTime >= 100 || uploadedBytes == totalBytes) {
+                    if (now - lastProgressTime >= 100 || uploadedBytes == bytesToStream) {
                         lastProgressTime = now
-                        val pct = if (totalBytes > 0) Math.min(100, Math.round((uploadedBytes.toDouble() / totalBytes.toDouble()) * 100)).toInt() else 0
+                        val currentGlobalBytes = offset + uploadedBytes
+                        val pct = if (totalFileSize > 0) Math.min(100, Math.round((currentGlobalBytes.toDouble() / totalFileSize.toDouble()) * 100)).toInt() else 0
                         val evt = Arguments.createMap().apply {
                             putString("taskId", taskId)
-                            putDouble("bytesUploaded", uploadedBytes.toDouble())
-                            putDouble("totalBytes", totalBytes.toDouble())
+                            putDouble("bytesUploaded", currentGlobalBytes.toDouble())
+                            putDouble("totalBytes", totalFileSize.toDouble())
                             putInt("percentage", pct)
                         }
                         reactContext
@@ -154,6 +177,16 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                     val map = Arguments.createMap().apply {
                         putInt("statusCode", responseCode)
                         putString("response", resp)
+                        putBoolean("isComplete", true)
+                    }
+                    promise.resolve(map)
+                } else if (responseCode == 308) {
+                    // Resume Incomplete - read Range header
+                    val rangeHeader = connection.getHeaderField("Range")
+                    val map = Arguments.createMap().apply {
+                        putInt("statusCode", responseCode)
+                        putString("range", rangeHeader ?: "")
+                        putBoolean("isComplete", false)
                     }
                     promise.resolve(map)
                 } else {
@@ -163,6 +196,41 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                 connection.disconnect()
             } catch (e: Exception) {
                 promise.reject("UPLOAD_ERROR", e.message, e)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun readFileChunk(filePath: String, offset: Double, length: Double, promise: Promise) {
+        Thread {
+            try {
+                val cleanPath = filePath.replace("file://", "")
+                val file = File(cleanPath)
+                if (!file.exists() || !file.isFile) {
+                    promise.reject("FILE_NOT_FOUND", "File does not exist: $cleanPath")
+                    return@Thread
+                }
+                val fileLen = file.length()
+                val longOffset = offset.toLong()
+                val intLength = length.toInt()
+
+                if (longOffset >= fileLen) {
+                    promise.resolve("")
+                    return@Thread
+                }
+
+                val actualLength = Math.min(intLength.toLong(), fileLen - longOffset).toInt()
+                val buffer = ByteArray(actualLength)
+
+                RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(longOffset)
+                    raf.readFully(buffer)
+                }
+
+                val base64 = android.util.Base64.encodeToString(buffer, android.util.Base64.NO_WRAP)
+                promise.resolve(base64)
+            } catch (e: Exception) {
+                promise.reject("READ_CHUNK_ERROR", e.message, e)
             }
         }.start()
     }
