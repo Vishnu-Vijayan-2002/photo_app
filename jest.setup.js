@@ -87,6 +87,9 @@ jest.mock('react-native', () => {
     writeFileBytes: jest.fn().mockResolvedValue(1024),
     copyExif: jest.fn().mockResolvedValue(true),
     extractEmbeddedJpeg: jest.fn((path) => Promise.resolve(path)),
+    extractRawThumbnail: jest.fn((path) => Promise.resolve('file:///mock_thumb.jpg')),
+    getImageInfo: jest.fn().mockResolvedValue({ width: 4000, height: 3000, exif: null }),
+    getFileSize: jest.fn().mockResolvedValue(1024),
   };
 
   RN.NativeModules.NativeDatabaseModule = {

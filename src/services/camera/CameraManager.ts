@@ -3,7 +3,7 @@
  * Master orchestration service for camera connectivity and incoming photo ingestion.
  */
 
-import { CameraInfo, ConnectionMode, ConnectionStatus } from '../../types/camera';
+import { CameraInfo, ConnectionMode, ConnectionStatus, ExifData } from '../../types/camera';
 import { Photo } from '../../types/photo';
 import { NativeModules } from 'react-native';
 import { mockCameraService } from './MockCameraService';
@@ -13,11 +13,11 @@ import { localWatcherService } from './LocalWatcherService';
 import { photoRepo } from '../../database/photoRepository';
 import { sessionRepo } from '../../database/sessionRepository';
 import { photoStorageManager } from '../storage/PhotoStorageManager';
-import { ExifParser } from '../exif/ExifParser';
 import { autoGradePipeline } from '../image/AutoGradePipeline';
 import { presetManager } from '../preset/PresetManager';
 import { uploadQueueManager } from '../queue/UploadQueueManager';
 import { errorBus } from '../errors/ErrorBus';
+import { readImageInfo } from '../image/ImageInfo';
 
 export type PhotoIngestedListener = (photo: Photo) => void;
 export type CameraStatusListener = (info: CameraInfo) => void;
@@ -82,6 +82,19 @@ export class CameraManager {
       if (!thumbnail) {
         thumbnail = photoStorageManager.generatePlaceholderThumbnail(meta.fileName, isRaw, format);
       }
+
+      let width = 0;
+      let height = 0;
+      let exif: ExifData | undefined = undefined;
+      try {
+        const info = await readImageInfo(meta.localPath);
+        width = info.width;
+        height = info.height;
+        exif = info.exif;
+      } catch (err: any) {
+        errorBus.report('EXIF_READ_FAILED', err?.message || 'Failed to read image info and EXIF');
+      }
+
       await this.handleIncomingPhoto({
         fileName: meta.fileName,
         localPath: meta.localPath,
@@ -90,9 +103,9 @@ export class CameraManager {
         mimeType: photoStorageManager.getMimeType(meta.fileName),
         isRaw,
         rawFormat: format,
-        exif: ExifParser.parse(new Uint8Array(16)),
-        width: 6000,
-        height: 4000,
+        exif,
+        width,
+        height,
       });
     });
 
@@ -108,6 +121,24 @@ export class CameraManager {
       if (!thumbnail) {
         thumbnail = photoStorageManager.generatePlaceholderThumbnail(meta.fileName, isRaw, format);
       }
+
+      let width = meta.width || 0;
+      let height = meta.height || 0;
+      let exif: ExifData | undefined = undefined;
+
+      if (!width || !height) {
+        try {
+          const info = await readImageInfo(meta.localPath);
+          width = info.width;
+          height = info.height;
+          exif = info.exif;
+        } catch (err: any) {
+          errorBus.report('EXIF_READ_FAILED', err?.message || 'Failed to read image info and EXIF metadata');
+          width = 0;
+          height = 0;
+        }
+      }
+
       await this.handleIncomingPhoto({
         fileName: meta.fileName,
         localPath: meta.localPath,
@@ -116,9 +147,9 @@ export class CameraManager {
         mimeType: photoStorageManager.getMimeType(meta.fileName),
         isRaw,
         rawFormat: format,
-        exif: ExifParser.parse(new Uint8Array(16)),
-        width: meta.width || 6000,
-        height: meta.height || 4000,
+        exif,
+        width,
+        height,
       });
     });
 
@@ -132,6 +163,18 @@ export class CameraManager {
     localWatcherService.setOnPhotoReceived(async (meta) => {
       const { isRaw, format } = photoStorageManager.getRawFormat(meta.fileName);
       const thumbnail = photoStorageManager.generatePlaceholderThumbnail(meta.fileName, isRaw, format);
+      let width = 0;
+      let height = 0;
+      let exif: ExifData | undefined = undefined;
+      try {
+        const info = await readImageInfo(meta.localPath);
+        width = info.width;
+        height = info.height;
+        exif = info.exif;
+      } catch (err: any) {
+        errorBus.report('EXIF_READ_FAILED', err?.message || 'Failed to read image info and EXIF');
+      }
+
       await this.handleIncomingPhoto({
         fileName: meta.fileName,
         localPath: meta.localPath,
@@ -140,9 +183,9 @@ export class CameraManager {
         mimeType: photoStorageManager.getMimeType(meta.fileName),
         isRaw,
         rawFormat: format,
-        exif: ExifParser.parse(new Uint8Array(16)),
-        width: 6000,
-        height: 4000,
+        exif,
+        width,
+        height,
       });
     });
   }

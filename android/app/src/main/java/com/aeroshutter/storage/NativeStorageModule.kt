@@ -26,7 +26,7 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun getStorageMetrics(promise: Promise) {
         try {
-            val photosDir = File(reactContext.getExternalFilesDir(null), "Photos")
+            val photosDir = photosDir(reactContext)
             var totalSize = 0L
             var fileCount = 0
 
@@ -602,6 +602,134 @@ class NativeStorageModule(private val reactContext: ReactApplicationContext) :
                 promise.reject("NO_PREVIEW_FOUND", "No valid embedded JPEG preview found in ${srcFile.name}")
             } catch (e: Exception) {
                 promise.reject("EXTRACT_ERROR", e.message, e)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun getFileSize(filePath: String, promise: Promise) {
+        Thread {
+            try {
+                val cleanPath = filePath.replace("file://", "")
+                val file = File(cleanPath)
+                if (!file.exists() || !file.isFile) {
+                    promise.reject("FILE_NOT_FOUND", "File not found: $cleanPath")
+                    return@Thread
+                }
+                promise.resolve(file.length().toDouble())
+            } catch (e: Exception) {
+                promise.reject("FILE_SIZE_ERROR", e.message ?: "Failed to get file size", e)
+            }
+        }.start()
+    }
+
+    @ReactMethod
+    fun getImageInfo(filePath: String, promise: Promise) {
+        Thread {
+            try {
+                val cleanPath = filePath.replace("file://", "")
+                val file = File(cleanPath)
+                if (!file.exists() || !file.isFile) {
+                    promise.reject("FILE_NOT_FOUND", "File not found: $cleanPath")
+                    return@Thread
+                }
+
+                val exif = androidx.exifinterface.media.ExifInterface(file.absolutePath)
+
+                var width = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_WIDTH, 0)
+                var height = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_LENGTH, 0)
+
+                if (width <= 0 || height <= 0) {
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+                    if (opts.outWidth > 0 && opts.outHeight > 0) {
+                        width = opts.outWidth
+                        height = opts.outHeight
+                    }
+                }
+
+                val make = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE) ?: ""
+                val model = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL) ?: ""
+                val lensModel = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_LENS_MODEL) ?: ""
+
+                // Focal length
+                val focalLengthDouble = exif.getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_FOCAL_LENGTH, 0.0)
+                val focalLength = if (focalLengthDouble > 0) "${focalLengthDouble.toInt()}mm" else (exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_FOCAL_LENGTH) ?: "")
+
+                // Aperture / F-number as "f/1.8"
+                val fNumberDouble = exif.getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_F_NUMBER, 0.0)
+                val aperture = if (fNumberDouble > 0) {
+                    val formatted = if (fNumberDouble == fNumberDouble.toInt().toDouble()) "${fNumberDouble.toInt()}" else "$fNumberDouble"
+                    "f/$formatted"
+                } else {
+                    val rawF = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_F_NUMBER)
+                    if (!rawF.isNullOrEmpty()) if (rawF.startsWith("f/")) rawF else "f/$rawF" else ""
+                }
+
+                // Shutter speed as "1/250" or "2s"
+                val expTimeDouble = exif.getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME, 0.0)
+                val shutterSpeed = if (expTimeDouble > 0) {
+                    if (expTimeDouble < 1.0) {
+                        val denom = Math.round(1.0 / expTimeDouble)
+                        "1/$denom"
+                    } else {
+                        val sec = if (expTimeDouble == expTimeDouble.toInt().toDouble()) "${expTimeDouble.toInt()}" else "$expTimeDouble"
+                        "${sec}s"
+                    }
+                } else {
+                    exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME) ?: ""
+                }
+
+                // ISO
+                val iso = exif.getAttributeInt(
+                    androidx.exifinterface.media.ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                    exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_ISO_SPEED_RATINGS, 0)
+                )
+
+                // Orientation
+                val orientation = exif.getAttributeInt(
+                    androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                    androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                )
+
+                // DateTimeOriginal to epoch milliseconds ("yyyy:MM:dd HH:mm:ss")
+                var capturedAt: Double = 0.0
+                val dateStr = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)
+                    ?: exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME)
+                if (!dateStr.isNullOrEmpty()) {
+                    try {
+                        val sdf = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
+                        val d = sdf.parse(dateStr)
+                        if (d != null) {
+                            capturedAt = d.time.toDouble()
+                        }
+                    } catch (ignored: Exception) {}
+                }
+
+                val exifMap = Arguments.createMap().apply {
+                    putString("make", make)
+                    putString("model", model)
+                    putString("lens", lensModel)
+                    putString("focalLength", focalLength)
+                    putString("aperture", aperture)
+                    putString("shutterSpeed", shutterSpeed)
+                    putInt("iso", iso)
+                    putInt("orientation", orientation)
+                    if (capturedAt > 0) {
+                        putDouble("capturedAt", capturedAt)
+                    }
+                }
+
+                val result = Arguments.createMap().apply {
+                    putInt("width", width)
+                    putInt("height", height)
+                    putMap("exif", exifMap)
+                }
+                promise.resolve(result)
+            } catch (e: Exception) {
+                promise.reject("IMAGE_INFO_ERROR", e.message ?: "Failed to read image info", e)
             }
         }.start()
     }

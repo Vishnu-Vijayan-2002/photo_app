@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.*
 import android.os.Build
+import com.aeroshutter.storage.photosDir
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import kotlinx.coroutines.*
@@ -280,13 +281,27 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
             while (isActive && connection != null) {
                 val read = conn.bulkTransfer(epInt, buf, buf.size, 500)
                 if (read < 0) {
-                    consecutiveTimeouts++
-                    val mgr = usbManager
-                    val isAttached = mgr?.deviceList?.values?.any { it.deviceId == device.deviceId } == true
-                    if (!isAttached || consecutiveTimeouts >= 10) {
+                    val isAttached = usbManager?.deviceList?.values?.any { it.deviceId == device.deviceId } == true
+                    if (!isAttached) {
                         closeSessionInternal()
                         sendEvent("USB_DISCONNECTED", null)
                         break
+                    }
+                    consecutiveTimeouts++
+                    val action = nextHealthAction(isAttached, consecutiveTimeouts, probeFailed = false)
+                    if (action == HealthAction.PROBE) {
+                        try {
+                            transport.transaction(0x1001, requireOk = true) // GetDeviceInfo
+                        } catch (e: Exception) {
+                            val errMap = Arguments.createMap().apply {
+                                putString("code", "USB_SESSION_LOST")
+                                putString("message", e.message ?: "Camera did not answer a keep-alive request")
+                            }
+                            sendEvent("USB_ERROR", errMap)
+                            closeSessionInternal()
+                            sendEvent("USB_DISCONNECTED", null)
+                            break
+                        }
                     }
                     continue
                 }
@@ -335,8 +350,7 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
             for (handle in channel) {
                 if (!isActive || connection == null) break
 
-                val photosDir = File(reactContext.filesDir, "Photos")
-                if (!photosDir.exists()) photosDir.mkdirs()
+                val photosDirectory = photosDir(reactContext)
 
                 var partFile: File? = null
                 var targetFile: File? = null
@@ -369,16 +383,16 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
                     val baseName = if (dotIdx != -1) rawName.substring(0, dotIdx) else rawName
                     val fileExt = if (dotIdx != -1) rawName.substring(dotIdx) else ""
 
-                    var candidate = File(photosDir, rawName)
+                    var candidate = File(photosDirectory, rawName)
                     var counter = 1
                     while (!candidate.createNewFile()) {
-                        candidate = File(photosDir, "${baseName}_$counter$fileExt")
+                        candidate = File(photosDirectory, "${baseName}_$counter$fileExt")
                         counter++
                     }
                     targetFile = candidate
 
                     // Stream object with transport.transaction(0x1009, intArrayOf(handle), sink = FileOutputStream(part))
-                    val part = File(photosDir, ".${System.currentTimeMillis()}_$handle.part")
+                    val part = File(photosDirectory, ".${System.currentTimeMillis()}_$handle.part")
                     partFile = part
 
                     val fos = FileOutputStream(part)
@@ -390,9 +404,17 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
                         fos.close()
                     }
 
-                    // Check written size equals info.size (when info.size is not 0xFFFFFFFF)
-                    if (info.size != 0xFFFFFFFFL && part.length() != info.size) {
-                        throw IOException("Written size ${part.length()} does not match object info size ${info.size}")
+                    // Check size: empty, truncated, or mismatch warning
+                    if (part.length() == 0L) {
+                        throw IOException("Camera sent an empty file")
+                    } else if (info.size != 0xFFFFFFFFL && info.size > 0 && part.length() < info.size) {
+                        throw IOException("File is truncated: received ${part.length()} of ${info.size} bytes")
+                    } else if (info.size != 0xFFFFFFFFL && info.size > 0 && part.length() > info.size) {
+                        val warnMap = Arguments.createMap().apply {
+                            putString("code", "SIZE_MISMATCH_WARNING")
+                            putString("message", "Camera reported ${info.size} bytes but sent ${part.length()}")
+                        }
+                        sendEvent("USB_ERROR", warnMap)
                     }
 
                     if (candidate.exists()) {

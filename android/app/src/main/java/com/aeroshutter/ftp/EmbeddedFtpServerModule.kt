@@ -2,6 +2,7 @@ package com.aeroshutter.ftp
 
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.aeroshutter.storage.photosDir
 import java.io.File
 
 class EmbeddedFtpServerModule(private val reactContext: ReactApplicationContext) :
@@ -14,11 +15,10 @@ class EmbeddedFtpServerModule(private val reactContext: ReactApplicationContext)
     @ReactMethod
     fun startServer(port: Int, promise: Promise) {
         try {
-            val photosDir = File(reactContext.getExternalFilesDir(null), "Photos")
-            if (!photosDir.exists()) photosDir.mkdirs()
+            val photosDirectory = photosDir(reactContext)
 
             ftpServer?.stop()
-            val server = CameraFtpServer(port, photosDir) { file ->
+            val server = CameraFtpServer(port, photosDirectory) { file ->
                 val event = Arguments.createMap().apply {
                     putString("fileName", file.name)
                     putString("localPath", "file://" + file.absolutePath)
