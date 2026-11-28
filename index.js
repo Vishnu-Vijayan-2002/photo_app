@@ -1,5 +1,6 @@
+import 'react-native-get-random-values';
 /**
- * AeroShutter - Real-Time Camera Tethering & Instant Cloud Upload
+ * TetherFlow (formerly AeroShutter) - Real-Time Camera Tethering & Instant Cloud Upload
  * Entry Point
  */
 

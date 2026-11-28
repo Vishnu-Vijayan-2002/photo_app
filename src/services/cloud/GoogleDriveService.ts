@@ -136,9 +136,12 @@ export class GoogleDriveService {
       const folder = await folderPromise;
       return folder;
     } finally {
-      setTimeout(() => {
+      const t = setTimeout(() => {
         this.pendingSessionFolders.delete(cacheKey);
       }, 15000);
+      if (t && typeof (t as any).unref === 'function') {
+        (t as any).unref();
+      }
     }
   }
 
@@ -240,6 +243,10 @@ export class GoogleDriveService {
    */
   public getShareableLink(folderId: string): string {
     return `https://drive.google.com/drive/folders/${folderId}?usp=sharing`;
+  }
+
+  public dispose(): void {
+    this.pendingSessionFolders.clear();
   }
 }
 

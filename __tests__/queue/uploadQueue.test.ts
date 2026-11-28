@@ -37,5 +37,9 @@ describe('AeroShutter Upload Queue Manager', () => {
     state = await uploadQueueManager.getState();
     expect(state.isPaused).toBe(false);
   });
+
+  afterAll(() => {
+    uploadQueueManager.dispose();
+  });
 });
 

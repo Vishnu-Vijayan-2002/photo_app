@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, Switch, ScrollView, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, Switch, ScrollView, TouchableOpacity, Alert } from 'react-native';
 import { useApp } from '../context/AppContext';
 import { Header } from '../components/common/Header';
 import { Card } from '../components/common/Card';
@@ -38,6 +38,24 @@ export const SettingsScreen: React.FC = () => {
   };
 
   const handleWorkflowChange = async (mode: WorkflowMode) => {
+    if (workflowMode === 'MANUAL' && (mode === 'DIRECT_TO_CLOUD' || mode === 'EDIT_THEN_UPLOAD')) {
+      Alert.alert(
+        'Automatic Cloud Upload',
+        'Photos will be uploaded to your Google Drive automatically upon camera capture. Do you want to enable this?',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Enable',
+            style: 'default',
+            onPress: async () => {
+              setWorkflowModeState(mode);
+              await presetManager.setWorkflowMode(mode);
+            },
+          },
+        ]
+      );
+      return;
+    }
     setWorkflowModeState(mode);
     await presetManager.setWorkflowMode(mode);
   };

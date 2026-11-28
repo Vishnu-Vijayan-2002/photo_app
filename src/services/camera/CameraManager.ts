@@ -51,21 +51,23 @@ export class CameraManager {
   }
 
   private setupListeners() {
-    // Mock Camera Ingestion
-    mockCameraService.setPhotoCallback(async (shot) => {
-      await this.handleIncomingPhoto({
-        fileName: shot.fileName,
-        localPath: shot.localPath,
-        thumbnailPath: shot.thumbnailPath,
-        fileSize: shot.fileSize,
-        mimeType: shot.mimeType,
-        isRaw: shot.isRaw,
-        rawFormat: shot.rawFormat,
-        exif: shot.exif,
-        width: shot.width,
-        height: shot.height,
+    if (__DEV__) {
+      // Mock Camera Ingestion (dev only)
+      mockCameraService.setPhotoCallback(async (shot) => {
+        await this.handleIncomingPhoto({
+          fileName: shot.fileName,
+          localPath: shot.localPath,
+          thumbnailPath: shot.thumbnailPath,
+          fileSize: shot.fileSize,
+          mimeType: shot.mimeType,
+          isRaw: shot.isRaw,
+          rawFormat: shot.rawFormat,
+          exif: shot.exif,
+          width: shot.width,
+          height: shot.height,
+        });
       });
-    });
+    }
 
     // FTP Server Ingestion
     ftpServerService.setOnPhotoReceived(async (meta) => {
@@ -139,13 +141,20 @@ export class CameraManager {
   }
 
   public async setConnectionMode(mode: ConnectionMode): Promise<void> {
+    if (!__DEV__ && mode === 'MOCK_SIMULATOR') {
+      mode = 'USB_OTG';
+    }
     // Disconnect current mode
     await this.disconnect();
     this.currentMode = mode;
 
     switch (mode) {
       case 'MOCK_SIMULATOR':
-        this.cameraInfo = mockCameraService.getCameraInfo();
+        if (__DEV__) {
+          this.cameraInfo = mockCameraService.getCameraInfo();
+        } else {
+          return this.setConnectionMode('USB_OTG');
+        }
         break;
       case 'FTP_WIFI':
         const ftpConfig = ftpServerService.getConfig();
@@ -244,26 +253,29 @@ export class CameraManager {
 
     switch (this.currentMode) {
       case 'MOCK_SIMULATOR':
-        await mockCameraService.connect();
-        this.cameraInfo = mockCameraService.getCameraInfo();
-        break;
+        if (__DEV__) {
+          await mockCameraService.connect();
+          this.cameraInfo = mockCameraService.getCameraInfo();
+          this.notifyStatusListeners();
+          return true;
+        } else {
+          return false;
+        }
       case 'FTP_WIFI':
         await ftpServerService.startServer();
         this.cameraInfo.status = 'LISTENING';
         this.cameraInfo.ipAddress = ftpServerService.getConfig().activeIp;
         this.cameraInfo.port = ftpServerService.getConfig().port;
-        break;
+        this.notifyStatusListeners();
+        return true;
       case 'USB_OTG':
-        await this.scanAndConnectUsb();
-        break;
+        return await this.scanAndConnectUsb();
       case 'HOT_FOLDER':
         await localWatcherService.startWatching();
         this.cameraInfo.status = 'LISTENING';
-        break;
+        this.notifyStatusListeners();
+        return true;
     }
-
-    this.notifyStatusListeners();
-    return true;
   }
 
   public async disconnect(): Promise<void> {
@@ -283,7 +295,7 @@ export class CameraManager {
   }
 
   public async triggerRemoteShutter(): Promise<void> {
-    if (this.currentMode === 'MOCK_SIMULATOR') {
+    if (__DEV__ && this.currentMode === 'MOCK_SIMULATOR') {
       mockCameraService.captureShot();
     } else if (this.currentMode === 'USB_OTG') {
       await usbTetherService.triggerShutter();

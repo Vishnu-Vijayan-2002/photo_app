@@ -106,6 +106,15 @@ export class UploadQueueRepository {
     );
   }
 
+  async updateDriveFolderId(id: string, folderId: string): Promise<void> {
+    const db = dbManager.getDriver();
+    await db.executeSql('UPDATE upload_queue SET drive_folder_id = ?, updated_at = ? WHERE id = ?', [
+      folderId,
+      Date.now(),
+      id,
+    ]);
+  }
+
   async markCompleted(id: string, driveFileId: string): Promise<void> {
     const db = dbManager.getDriver();
     const now = Date.now();

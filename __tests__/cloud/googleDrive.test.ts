@@ -105,6 +105,10 @@ describe('Google Drive Cloud Integration', () => {
     await googleAuthService.connectWithToken('ya29.a0AfH6SM_test_token_live');
   });
 
+  afterAll(async () => {
+    googleDriveService.dispose();
+  });
+
   test('should authenticate user and return valid access token', async () => {
     const account = googleAuthService.getCurrentAccount();
     expect(account).toBeDefined();

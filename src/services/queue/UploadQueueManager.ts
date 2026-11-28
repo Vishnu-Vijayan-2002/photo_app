@@ -45,6 +45,7 @@ export class UploadQueueManager {
   private lastTransferredBytes = 0;
   private lastSpeedCheckTime = Date.now();
   private listeners: Set<(state: UploadQueueState) => void> = new Set();
+  private speedTimer: any = null;
 
   public static getInstance(): UploadQueueManager {
     if (!UploadQueueManager.instance) {
@@ -78,9 +79,20 @@ export class UploadQueueManager {
     });
 
     // Speed calculation ticker
-    setInterval(() => {
+    this.speedTimer = setInterval(() => {
       this.calculateSpeedMetrics();
     }, 1000);
+    if (this.speedTimer && typeof this.speedTimer.unref === 'function') {
+      this.speedTimer.unref();
+    }
+  }
+
+  public dispose(): void {
+    if (this.speedTimer) {
+      clearInterval(this.speedTimer);
+      this.speedTimer = null;
+    }
+    this.listeners.clear();
   }
 
   public getUploadMode(): UploadMode {
@@ -177,24 +189,28 @@ export class UploadQueueManager {
     return tasks;
   }
 
+  public async ensureDriveFolder(sessionId: string): Promise<string> {
+    const session = await sessionRepo.getSessionById(sessionId);
+    if (session?.driveFolderId && !session.driveFolderId.startsWith('gdir_')) {
+      return session.driveFolderId;
+    }
+    const folderName = session?.name || 'Studio Session';
+    const folder = await googleDriveService.createSessionFolder(folderName);
+    if (session) {
+      await sessionRepo.updateDriveFolder(session.id, folder.id, folder.webViewLink || '');
+    }
+    return folder.id;
+  }
+
   public async enqueuePhoto(photo: Photo): Promise<UploadTask> {
     const session = await sessionRepo.getSessionById(photo.sessionId);
-    let driveFolderId = session?.driveFolderId;
+    let driveFolderId = session?.driveFolderId || '';
 
-    if (!driveFolderId) {
-      if (googleAuthService.isAuthenticated()) {
-        try {
-          const folderName = session?.name || 'Studio Session';
-          const folder = await googleDriveService.createSessionFolder(folderName);
-          driveFolderId = folder.id;
-          if (session) {
-            await sessionRepo.updateDriveFolder(session.id, folder.id, folder.webViewLink || '');
-          }
-        } catch {
-          driveFolderId = 'gdir_session_' + (session?.id || 'default');
-        }
-      } else {
-        driveFolderId = 'gdir_session_' + (session?.id || 'default');
+    if (!driveFolderId && googleAuthService.isAuthenticated()) {
+      try {
+        driveFolderId = await this.ensureDriveFolder(photo.sessionId);
+      } catch (err) {
+        console.warn('Could not ensure Drive folder at enqueue time, deferring:', err);
       }
     }
 
@@ -240,21 +256,16 @@ export class UploadQueueManager {
         const candidate = pending[0];
         if (this.activeTasks.has(candidate.id)) break;
 
-        // If candidate's driveFolderId is a deferred placeholder, resolve it now with the live Google Account
-        if (candidate.driveFolderId.startsWith('gdir_')) {
+        // If candidate's driveFolderId is empty, resolve it now with the live Google Account
+        if (!candidate.driveFolderId || candidate.driveFolderId.startsWith('gdir_')) {
           try {
-            const session = await sessionRepo.getSessionById(candidate.sessionId);
-            let folderId = session?.driveFolderId;
-            if (!folderId || folderId.startsWith('gdir_')) {
-              const folder = await googleDriveService.createSessionFolder(session?.name || 'Studio Session');
-              folderId = folder.id;
-              if (session) {
-                await sessionRepo.updateDriveFolder(session.id, folder.id, folder.webViewLink || '');
-              }
-            }
-            candidate.driveFolderId = folderId;
-          } catch {
-            // Proceed to upload
+            candidate.driveFolderId = await this.ensureDriveFolder(candidate.sessionId);
+            await uploadQueueRepo.updateDriveFolderId(candidate.id, candidate.driveFolderId);
+          } catch (err) {
+            console.warn('Failed to ensure Drive folder for candidate:', err);
+            await uploadQueueRepo.markFailed(candidate.id, 'Failed to resolve Google Drive destination folder');
+            this.notify();
+            continue;
           }
         }
 

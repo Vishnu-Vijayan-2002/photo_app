@@ -1,18 +1,23 @@
 /**
  * TetherFlow Google Authentication Service
- * Handles OAuth 2.0 PKCE authorization, token management, hardware Keystore storage,
- * live profile querying, real Drive storage quota, and token refresh mutex.
+ * Implements Google OAuth 2.0 with PKCE (RFC 7636), cryptographic state validation,
+ * hardware Keystore token persistence, live storage quota querying, and errorBus reporting.
  */
 
 import { GoogleDriveAccount } from '../../types/googleDrive';
 import { Linking } from 'react-native';
 import { persistentStorage } from '../storage/PersistentStorage';
+import { GOOGLE_OAUTH } from '../../config/google';
+import { errorBus } from '../errors/ErrorBus';
+import { sha256 } from 'js-sha256';
 
 export class GoogleAuthService {
   private static instance: GoogleAuthService;
   private currentAccount: GoogleDriveAccount | null = null;
   private authListeners: Set<(account: GoogleDriveAccount | null) => void> = new Set();
   private refreshPromise: Promise<string> | null = null;
+  private needsReauth: boolean = false;
+  private linkingSubscription: any = null;
 
   private static readonly GOOGLE_OAUTH_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
   private static readonly GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -20,10 +25,9 @@ export class GoogleAuthService {
   private static readonly GOOGLE_USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v3/userinfo';
   private static readonly GOOGLE_ABOUT_ENDPOINT = 'https://www.googleapis.com/drive/v3/about?fields=user,storageQuota';
 
-  // Least-privilege security scope: app only accesses files it creates, avoiding broad Drive scan access
-  public static readonly DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email openid';
-  public static readonly REDIRECT_URI = 'com.aeroshutter://oauth2redirect';
-  public static readonly CLIENT_ID = '939641947148-fri6s0656fg5gada0jdklr0pbbtopc3k.apps.googleusercontent.com';
+  public static readonly DRIVE_SCOPE = GOOGLE_OAUTH.scopes;
+  public static readonly REDIRECT_URI = GOOGLE_OAUTH.redirectUri;
+  public static readonly CLIENT_ID = GOOGLE_OAUTH.clientId;
 
   public static getInstance(): GoogleAuthService {
     if (!GoogleAuthService.instance) {
@@ -42,21 +46,41 @@ export class GoogleAuthService {
    * Listen for incoming OAuth2 redirect deep links
    */
   private setupDeepLinkListener(): void {
-    Linking.addEventListener('url', (event) => {
-      if (event && event.url && event.url.startsWith('com.aeroshutter://oauth2redirect')) {
+    const handleUrl = (event: { url: string }) => {
+      if (event && event.url && event.url.startsWith(GoogleAuthService.REDIRECT_URI)) {
         this.handleOAuthRedirectUrl(event.url).catch((err) => {
-          console.error('Failed to handle OAuth redirect:', err);
+          errorBus.report('OAUTH_REDIRECT_FAILED', err?.message || 'OAuth deep link handling failed');
         });
       }
-    });
+    };
+
+    this.linkingSubscription = Linking.addEventListener('url', handleUrl);
 
     Linking.getInitialURL().then((url) => {
-      if (url && url.startsWith('com.aeroshutter://oauth2redirect')) {
+      if (url && url.startsWith(GoogleAuthService.REDIRECT_URI)) {
         this.handleOAuthRedirectUrl(url).catch((err) => {
-          console.error('Failed to handle initial OAuth redirect:', err);
+          errorBus.report('OAUTH_INITIAL_URL_FAILED', err?.message || 'Initial OAuth deep link failed');
         });
       }
+    }).catch((err) => {
+      errorBus.report('GET_INITIAL_URL_ERROR', err?.message || 'Failed to read initial URL');
     });
+  }
+
+  /**
+   * Tear down listeners and pending async resources
+   */
+  public dispose(): void {
+    if (this.linkingSubscription && typeof this.linkingSubscription.remove === 'function') {
+      this.linkingSubscription.remove();
+      this.linkingSubscription = null;
+    }
+    this.authListeners.clear();
+    this.refreshPromise = null;
+  }
+
+  public isReauthRequired(): boolean {
+    return this.needsReauth;
   }
 
   /**
@@ -70,13 +94,14 @@ export class GoogleAuthService {
         if (parsed && parsed.accessToken) {
           this.currentAccount = parsed;
           this.notifyListeners();
-          // Silently refresh quota on restore
-          this.refreshStorageQuota().catch(() => {});
+          this.refreshStorageQuota().catch((e) => {
+            errorBus.report('QUOTA_REFRESH_FAILED', e?.message || 'Background quota refresh failed', true);
+          });
           return parsed;
         }
       }
 
-      // One-time legacy migration check: if found in legacy key, migrate to secure storage and remove plaintext
+      // Legacy migration check: if found in legacy key, migrate to secure storage and remove plaintext
       const legacy = await persistentStorage.getItem('aeroshutter_google_account');
       if (legacy) {
         const parsed: GoogleDriveAccount = JSON.parse(legacy);
@@ -88,8 +113,8 @@ export class GoogleAuthService {
           return parsed;
         }
       }
-    } catch {
-      // Ignore parse errors
+    } catch (err: any) {
+      errorBus.report('SESSION_RESTORE_ERROR', err?.message || 'Failed to restore secure session');
     }
     return null;
   }
@@ -99,15 +124,17 @@ export class GoogleAuthService {
   }
 
   public isAuthenticated(): boolean {
-    return this.currentAccount !== null && !!this.currentAccount.accessToken;
+    return this.currentAccount !== null && !!this.currentAccount.accessToken && !this.needsReauth;
   }
 
   public async signIn(clientId?: string): Promise<GoogleDriveAccount> {
-    if (this.currentAccount && this.currentAccount.accessToken) {
+    if (this.currentAccount && this.currentAccount.accessToken && !this.needsReauth) {
       return this.currentAccount;
     }
     await this.startGoogleOAuth(clientId);
-    throw new Error('Please complete authorization in your browser.');
+    const err: any = new Error('Please complete authorization in your browser.');
+    err.code = 'AUTH_PENDING';
+    throw err;
   }
 
   /**
@@ -176,7 +203,6 @@ export class GoogleAuthService {
         }
       }
 
-      // Ensure proper https: scheme for protocol-relative URLs
       if (photoUrl) {
         if (photoUrl.startsWith('//')) {
           photoUrl = 'https:' + photoUrl;
@@ -202,29 +228,34 @@ export class GoogleAuthService {
       };
 
       this.currentAccount = account;
+      this.needsReauth = false;
+
       // Store ONLY in Android Keystore / encrypted storage
       await persistentStorage.setSecureItem('tetherflow_google_account', JSON.stringify(account));
-      // Remove any unencrypted legacy entry
       await persistentStorage.removeItem('aeroshutter_google_account');
 
       this.notifyListeners();
       return account;
     } catch (err: any) {
+      errorBus.report('AUTH_VERIFICATION_FAILED', err?.message || 'Token verification failed');
       throw new Error(`Google Account verification failed: ${err?.message || 'Invalid or expired access token'}`);
     }
   }
 
-  /**
-   * Generate PKCE code verifier and code challenge
-   */
-  private generatePkcePair(): { verifier: string; challenge: string } {
+  private randomString(len: number): string {
+    const bytes = new Uint8Array(len);
+    crypto.getRandomValues(bytes);
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
-    let verifier = '';
-    for (let i = 0; i < 64; i++) {
-      verifier += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    // Simple URL-safe hash simulation for client code challenge
-    const challenge = encodeURIComponent(verifier);
+    return Array.from(bytes, (b) => chars[b % chars.length]).join('');
+  }
+
+  public generatePkcePair(): { verifier: string; challenge: string } {
+    const verifier = this.randomString(64);
+    const hash = sha256.array(verifier);
+    const challenge = btoa(String.fromCharCode(...hash))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
     return { verifier, challenge };
   }
 
@@ -234,9 +265,11 @@ export class GoogleAuthService {
   public async startGoogleOAuth(clientId?: string): Promise<void> {
     const effectiveClientId = clientId || GoogleAuthService.CLIENT_ID;
     const { verifier, challenge } = this.generatePkcePair();
+    const state = this.randomString(32);
 
     await persistentStorage.setSecureItem('oauth_code_verifier', verifier);
     await persistentStorage.setSecureItem('oauth_client_id', effectiveClientId);
+    await persistentStorage.setSecureItem('oauth_state', state);
 
     const url =
       `${GoogleAuthService.GOOGLE_OAUTH_AUTH_ENDPOINT}?` +
@@ -245,7 +278,8 @@ export class GoogleAuthService {
       `&response_type=code` +
       `&scope=${encodeURIComponent(GoogleAuthService.DRIVE_SCOPE)}` +
       `&code_challenge=${challenge}` +
-      `&code_challenge_method=plain` +
+      `&code_challenge_method=S256` +
+      `&state=${encodeURIComponent(state)}` +
       `&access_type=offline` +
       `&prompt=consent`;
 
@@ -259,24 +293,41 @@ export class GoogleAuthService {
     const query = url.split('?')[1];
     if (!query) throw new Error('Invalid redirect URL without query params');
 
+    // Parse parameters by splitting each pair on the FIRST '=' only
     const params: Record<string, string> = {};
     query.split('&').forEach((part) => {
-      const [k, v] = part.split('=');
-      if (k && v) params[decodeURIComponent(k)] = decodeURIComponent(v);
+      const idx = part.indexOf('=');
+      if (idx !== -1) {
+        const k = decodeURIComponent(part.slice(0, idx));
+        const v = decodeURIComponent(part.slice(idx + 1));
+        params[k] = v;
+      }
     });
 
     if (params.error) {
       throw new Error(`Google OAuth error: ${params.error_description || params.error}`);
     }
 
+    // Verify state parameter
+    const storedState = await persistentStorage.getSecureItem('oauth_state');
+    if (!storedState) {
+      // Ignore unsolicited deep link
+      const err: any = new Error('No OAuth state stored (unsolicited redirect)');
+      err.code = 'UNSOLICITED_REDIRECT';
+      throw err;
+    }
+
+    if (storedState !== params.state) {
+      await persistentStorage.removeSecureItem('oauth_state');
+      throw new Error('OAuth state mismatch');
+    }
+
+    // Delete oauth_state immediately after verification
+    await persistentStorage.removeSecureItem('oauth_state');
+
     const code = params.code;
     if (!code) {
-      // Fallback: check if response_type=token delivered access_token in hash/query
-      const token = params.access_token || url.match(/access_token=([^&]+)/)?.[1];
-      if (token) {
-        return this.connectWithToken(token);
-      }
-      throw new Error('No authorization code or token received');
+      throw new Error('No authorization code received in redirect');
     }
 
     const verifier = (await persistentStorage.getSecureItem('oauth_code_verifier')) || '';
@@ -295,6 +346,10 @@ export class GoogleAuthService {
         `&grant_type=authorization_code` +
         `&code_verifier=${encodeURIComponent(verifier)}`,
     });
+
+    // Cleanup PKCE parameters after token exchange
+    await persistentStorage.removeSecureItem('oauth_code_verifier');
+    await persistentStorage.removeSecureItem('oauth_client_id');
 
     if (!tokenRes.ok) {
       const err = await tokenRes.text();
@@ -320,7 +375,9 @@ export class GoogleAuthService {
     this.refreshPromise = (async () => {
       try {
         if (!this.currentAccount || !this.currentAccount.refreshToken) {
-          throw new Error('No refresh token available. User must re-authenticate.');
+          const err: any = new Error('No refresh token available. User must re-authenticate.');
+          err.code = 'NO_REFRESH_TOKEN';
+          throw err;
         }
 
         const clientId = (await persistentStorage.getSecureItem('oauth_client_id')) || GoogleAuthService.CLIENT_ID;
@@ -337,13 +394,25 @@ export class GoogleAuthService {
         });
 
         if (!res.ok) {
-          const errText = await res.text();
-          if (res.status === 400 || res.status === 401) {
-            // Invalid grant: session expired on Google's side
-            await this.signOut();
-            throw new Error('Google Drive session expired. Please re-authenticate.');
+          let errorData: any = {};
+          try {
+            errorData = await res.json();
+          } catch {
+            // Not json
           }
-          throw new Error(`Token refresh failed (${res.status}): ${errText}`);
+
+          if (errorData.error === 'invalid_grant') {
+            await this.signOut();
+            this.needsReauth = true;
+            this.notifyListeners();
+            const err: any = new Error('Google Drive session revoked or expired. Please re-authenticate.');
+            err.code = 'NEEDS_AUTH';
+            throw err;
+          }
+
+          const err: any = new Error(`Token refresh failed (${res.status}): ${errorData.error_description || res.statusText}`);
+          err.code = res.status >= 500 ? 'NETWORK' : 'AUTH_REFRESH_FAILED';
+          throw err;
         }
 
         const data = await res.json();
@@ -351,7 +420,9 @@ export class GoogleAuthService {
         const expiresIn = data.expires_in || 3600;
 
         if (!newAccessToken) {
-          throw new Error('No access_token returned by Google token refresh');
+          const err: any = new Error('No access_token returned by Google token refresh');
+          err.code = 'AUTH_REFRESH_FAILED';
+          throw err;
         }
 
         this.currentAccount.accessToken = newAccessToken;
@@ -360,6 +431,7 @@ export class GoogleAuthService {
           this.currentAccount.refreshToken = data.refresh_token;
         }
 
+        this.needsReauth = false;
         await persistentStorage.setSecureItem('tetherflow_google_account', JSON.stringify(this.currentAccount));
         this.notifyListeners();
         return newAccessToken;
@@ -372,7 +444,8 @@ export class GoogleAuthService {
   }
 
   /**
-   * Retrieve valid access token, auto-refreshing if expiring within 5 minutes
+   * Retrieve valid access token, auto-refreshing if expiring within 5 minutes.
+   * Throws if expired or refresh fails (never returns an expired token).
    */
   public async getValidAccessToken(): Promise<string> {
     if (!this.currentAccount || !this.currentAccount.accessToken) {
@@ -380,18 +453,26 @@ export class GoogleAuthService {
     }
 
     if (!this.currentAccount || !this.currentAccount.accessToken) {
-      throw new Error('User is not signed into Google Drive. Please connect your Google Account.');
+      const err: any = new Error('User is not signed into Google Drive. Please connect your Google Account.');
+      err.code = 'NOT_AUTHENTICATED';
+      throw err;
+    }
+
+    if (this.needsReauth) {
+      const err: any = new Error('Google Drive session expired. Please re-authenticate.');
+      err.code = 'NEEDS_AUTH';
+      throw err;
     }
 
     // Refresh if within 5 minutes of expiration
     const fiveMinutes = 5 * 60 * 1000;
     if (Date.now() + fiveMinutes >= this.currentAccount.expiresAt) {
       if (this.currentAccount.refreshToken) {
-        try {
-          return await this.refreshAccessToken();
-        } catch (refreshErr) {
-          console.warn('Auto-refresh error, attempting last-chance with current token:', refreshErr);
-        }
+        return await this.refreshAccessToken();
+      } else {
+        const err: any = new Error('Access token expired and no refresh token available');
+        err.code = 'NEEDS_AUTH';
+        throw err;
       }
     }
 
@@ -402,18 +483,24 @@ export class GoogleAuthService {
    * Sign out and revoke credentials from Google and local hardware Keystore
    */
   public async signOut(): Promise<void> {
-    const tokenToRevoke = this.currentAccount?.accessToken;
+    const tokenToRevoke = this.currentAccount?.refreshToken || this.currentAccount?.accessToken;
     this.currentAccount = null;
+    this.needsReauth = false;
 
     if (tokenToRevoke) {
       fetch(`${GoogleAuthService.GOOGLE_REVOKE_ENDPOINT}?token=${encodeURIComponent(tokenToRevoke)}`, {
         method: 'POST',
-      }).catch(() => {});
+      }).catch((err) => {
+        errorBus.report('TOKEN_REVOKE_FAILED', err?.message || 'Failed to revoke token on Google servers', true);
+      });
     }
 
     await persistentStorage.removeSecureItem('tetherflow_google_account');
+    await persistentStorage.removeSecureItem('oauth_state');
     await persistentStorage.removeSecureItem('oauth_code_verifier');
+    await persistentStorage.removeSecureItem('oauth_client_id');
     await persistentStorage.removeItem('aeroshutter_google_account');
+
     this.notifyListeners();
   }
 
@@ -421,7 +508,7 @@ export class GoogleAuthService {
    * Refresh storage quota metrics from Google Drive in real-time
    */
   public async refreshStorageQuota(): Promise<void> {
-    if (!this.currentAccount || !this.currentAccount.accessToken) return;
+    if (!this.currentAccount || !this.currentAccount.accessToken || this.needsReauth) return;
 
     try {
       const token = await this.getValidAccessToken();
@@ -444,9 +531,11 @@ export class GoogleAuthService {
           await persistentStorage.setSecureItem('tetherflow_google_account', JSON.stringify(this.currentAccount));
           this.notifyListeners();
         }
+      } else {
+        errorBus.report('QUOTA_FETCH_HTTP_ERROR', `Google Drive about returned status ${res.status}`);
       }
-    } catch {
-      // Ignore network failures on background quota refresh
+    } catch (err: any) {
+      errorBus.report('QUOTA_REFRESH_FAILED', err?.message || 'Failed to refresh quota');
     }
   }
 

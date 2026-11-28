@@ -42,7 +42,7 @@ export class ResumableUploader {
       parentFolderId = root.id;
     }
 
-    if (parentFolderId && !parentFolderId.startsWith('gdir_')) {
+    if (parentFolderId) {
       metadata.parents = [parentFolderId];
     }
 
@@ -143,14 +143,16 @@ export class ResumableUploader {
             totalBytes,
           });
 
-          let driveFileId = `gfile_${task.id}`;
-          if (nativeResult?.response) {
-            try {
-              const parsed = JSON.parse(nativeResult.response);
-              if (parsed.id) driveFileId = parsed.id;
-            } catch {
-              // fallback
-            }
+          if (!nativeResult?.response) {
+            throw new Error('Google Drive upload returned empty native response');
+          }
+          let driveFileId = '';
+          try {
+            const parsed = JSON.parse(nativeResult.response);
+            if (parsed.id) driveFileId = parsed.id;
+          } catch {}
+          if (!driveFileId) {
+            throw new Error('Google Drive upload response did not contain a valid file ID: ' + nativeResult.response);
           }
 
           onProgress({
@@ -170,7 +172,7 @@ export class ResumableUploader {
       } else {
         // Fallback for non-Android platforms: read native chunk and PUT
         let currentOffset = 0;
-        let driveFileId = `gfile_${task.id}`;
+        let driveFileId = '';
 
         while (currentOffset < totalBytes) {
           const chunkLen = Math.min(ResumableUploader.CHUNK_SIZE, totalBytes - currentOffset);
@@ -226,6 +228,10 @@ export class ResumableUploader {
             const err = await putRes.text();
             throw new Error(`Google Drive PUT returned HTTP ${putRes.status}: ${err}`);
           }
+        }
+
+        if (!driveFileId) {
+          throw new Error('Google Drive upload finished without returning file ID');
         }
 
         onProgress({

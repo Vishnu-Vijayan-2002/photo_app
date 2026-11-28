@@ -185,7 +185,7 @@ export class PresetManager {
   private allPresets: PhotoPreset[] = [...BUILT_IN_PRESETS];
   private defaultTransferChoice: TransferChoice = 'GRADED_PRESET';
   private autoApplyPresetId: string | null = null;
-  private workflowMode: WorkflowMode = 'EDIT_THEN_UPLOAD';
+  private workflowMode: WorkflowMode = 'MANUAL';
   private listeners: Set<() => void> = new Set();
   private initialized = false;
 
@@ -330,6 +330,11 @@ export class PresetManager {
 
   public getWorkflowMode(): WorkflowMode {
     return this.workflowMode;
+  }
+
+  public async applyAutoPreset(photo: any): Promise<any> {
+    const { autoGradePipeline } = require('../image/AutoGradePipeline');
+    return autoGradePipeline.applyAutoPreset(photo);
   }
 
   public subscribe(listener: () => void): () => void {
