@@ -17,6 +17,7 @@ import { ExifParser } from '../exif/ExifParser';
 import { autoGradePipeline } from '../image/AutoGradePipeline';
 import { presetManager } from '../preset/PresetManager';
 import { uploadQueueManager } from '../queue/UploadQueueManager';
+import { errorBus } from '../errors/ErrorBus';
 
 export type PhotoIngestedListener = (photo: Photo) => void;
 export type CameraStatusListener = (info: CameraInfo) => void;
@@ -116,9 +117,15 @@ export class CameraManager {
         isRaw,
         rawFormat: format,
         exif: ExifParser.parse(new Uint8Array(16)),
-        width: 6000,
-        height: 4000,
+        width: meta.width || 6000,
+        height: meta.height || 4000,
       });
+    });
+
+    usbTetherService.setOnDisconnect(() => {
+      if (this.currentMode === 'USB_OTG') {
+        this.updateStatus('DISCONNECTED');
+      }
     });
 
     // Local Watcher Ingestion
@@ -203,21 +210,38 @@ export class CameraManager {
       const dev = devices[0];
       const granted = await usbTetherService.requestUsbPermission(dev.deviceId);
       if (granted) {
-        await usbTetherService.startPtpSession(dev.deviceId);
-        const battery = await usbTetherService.getBatteryLevel();
-        const brand = (dev.brand as any) || 'Generic';
-        this.cameraInfo = {
-          id: `cam_usb_${dev.deviceId}`,
-          name: dev.productName || `${brand} Camera`,
-          brand,
-          model: dev.productName || 'Direct PTP',
-          mode: 'USB_OTG',
-          status: 'CONNECTED',
-          batteryLevel: battery !== null ? battery : undefined,
-          firmwareVersion: 'Direct USB',
-        };
-        this.notifyStatusListeners();
-        return true;
+        try {
+          const ptpInfo = await usbTetherService.startPtpSession(dev.deviceId);
+          const battery = await usbTetherService.getBatteryLevel();
+          const brand = (ptpInfo?.manufacturer as any) || (dev.brand as any) || 'Generic';
+          const model = ptpInfo?.model || dev.productName || `${brand} Camera`;
+          this.cameraInfo = {
+            id: `cam_usb_${dev.deviceId}`,
+            name: model,
+            brand,
+            model,
+            mode: 'USB_OTG',
+            status: 'CONNECTED',
+            batteryLevel: battery !== null ? battery : undefined,
+            firmwareVersion: 'PTP USB Host',
+          };
+          this.notifyStatusListeners();
+          return true;
+        } catch (sessionErr: any) {
+          errorBus.report('PTP_OPEN_FAILED', sessionErr?.message || 'Failed opening PTP session');
+          this.cameraInfo = {
+            id: `cam_usb_${dev.deviceId}`,
+            name: dev.productName || 'USB Camera',
+            brand: (dev.brand as any) || 'Generic',
+            model: 'Session Failed',
+            mode: 'USB_OTG',
+            status: 'ERROR',
+            batteryLevel: undefined,
+            firmwareVersion: 'Direct USB',
+          };
+          this.notifyStatusListeners();
+          return false;
+        }
       } else {
         this.cameraInfo = {
           id: `cam_usb_${dev.deviceId}`,

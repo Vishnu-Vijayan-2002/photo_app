@@ -43,8 +43,17 @@ jest.mock('react-native', () => {
   RN.NativeModules.UsbTetherModule = {
     getConnectedDevices: jest.fn().mockResolvedValue([]),
     requestPermission: jest.fn().mockResolvedValue(true),
-    openSession: jest.fn().mockResolvedValue(true),
+    openSession: jest.fn().mockResolvedValue({
+      manufacturer: 'Sony',
+      model: 'ILCE-7M4',
+      vendorExtensionId: 6,
+      operations: [0x1001, 0x1002, 0x1003, 0x1008, 0x1009, 0x100E],
+      events: [0x4002, 0x4003],
+      properties: [0x5001],
+    }),
     captureShutter: jest.fn().mockResolvedValue(true),
+    getBatteryLevel: jest.fn().mockResolvedValue(85),
+    closeSession: jest.fn().mockResolvedValue(true),
   };
 
   RN.NativeModules.EmbeddedFtpServerModule = {

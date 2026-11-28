@@ -9,8 +9,12 @@ import android.os.Build
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class UsbTetherModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext), UsbReceiver.UsbEventCallback {
@@ -29,14 +33,17 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
     private var endpointOut: UsbEndpoint? = null
     private var endpointInterrupt: UsbEndpoint? = null
 
-    private var transactionId = 1
-    private var isPollingEvents = false
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var ptpTransport: PtpTransport? = null
+    private var currentDeviceInfo: PtpDeviceInfo? = null
 
+    private var eventJob: Job? = null
+    private var downloadJob: Job? = null
+    private var objectChannel: Channel<Int>? = null
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var permissionPromise: Promise? = null
 
     init {
-        // Safe deferred initialization - never block app launch
         scope.launch {
             try {
                 val receiver = UsbReceiver(this@UsbTetherModule)
@@ -51,7 +58,11 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
                     reactContext.registerReceiver(receiver, filter)
                 }
             } catch (e: Exception) {
-                // Silently ignore if broadcast receiver registration fails
+                val map = Arguments.createMap().apply {
+                    putString("code", "RECEIVER_REGISTRATION_FAILED")
+                    putString("message", e.message ?: "Failed to register USB broadcast receiver")
+                }
+                sendEvent("USB_ERROR", map)
             }
         }
     }
@@ -102,7 +113,7 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
         }
         val device = mgr.deviceList.values.find { it.deviceId == deviceId }
         if (device == null) {
-            promise.reject("DEVICE_NOT_FOUND", "USB Device with ID $deviceId not found")
+            promise.reject("DEVICE_NOT_FOUND", "USB Device not found")
             return
         }
 
@@ -111,8 +122,12 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        this.permissionPromise = promise
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        permissionPromise = promise
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_IMMUTABLE
+        }
         val intent = PendingIntent.getBroadcast(
             reactContext,
             0,
@@ -141,57 +156,272 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
 
         scope.launch {
             try {
-                val conn = mgr.openDevice(device) ?: throw Exception("Failed to open USB device connection")
+                closeSessionInternal()
+
+                val conn = mgr.openDevice(device) ?: throw IOException("Failed to open USB device connection")
                 connection = conn
                 activeDevice = device
 
-                // Locate PTP / Still Image interface (Class 6)
+                // Find the interface with class 6 (also when device-level class is 0)
+                var ptpIface: UsbInterface? = null
                 for (i in 0 until device.interfaceCount) {
                     val iface = device.getInterface(i)
                     if (iface.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE || iface.interfaceClass == 6) {
-                        ptpInterface = iface
+                        ptpIface = iface
                         break
                     }
                 }
+                val iface = ptpIface ?: device.getInterface(0)
+                if (!conn.claimInterface(iface, true)) {
+                    throw IOException("Failed to claim USB PTP interface")
+                }
+                ptpInterface = iface
 
-                val iface = ptpInterface ?: device.getInterface(0)
-                conn.claimInterface(iface, true)
-
-                // Locate Bulk In / Bulk Out / Interrupt Endpoints
+                // Find bulk IN, bulk OUT and interrupt IN endpoints
+                var epIn: UsbEndpoint? = null
+                var epOut: UsbEndpoint? = null
+                var epInt: UsbEndpoint? = null
                 for (j in 0 until iface.endpointCount) {
                     val ep = iface.getEndpoint(j)
                     if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
                         if (ep.direction == UsbConstants.USB_DIR_IN) {
-                            endpointIn = ep
+                            epIn = ep
                         } else {
-                            endpointOut = ep
+                            epOut = ep
                         }
                     } else if (ep.type == UsbConstants.USB_ENDPOINT_XFER_INT) {
-                        endpointInterrupt = ep
+                        if (ep.direction == UsbConstants.USB_DIR_IN) {
+                            epInt = ep
+                        }
                     }
                 }
 
-                // Send OpenSession command
-                val cmd = PtpProtocolHandler.createCommandPacket(
-                    PtpProtocolHandler.PTP_OP_OPEN_SESSION,
-                    transactionId++,
-                    intArrayOf(1) // Session ID 1
-                )
-                conn.bulkTransfer(endpointOut, cmd, cmd.size, 2000)
+                if (epIn == null || epOut == null || epInt == null) {
+                    throw IOException("Required PTP endpoints (Bulk IN, Bulk OUT, Interrupt IN) not found on interface")
+                }
 
-                // Read OpenSession response
-                val respBuffer = ByteArray(512)
-                conn.bulkTransfer(endpointIn, respBuffer, respBuffer.size, 2000)
+                endpointIn = epIn
+                endpointOut = epOut
+                endpointInterrupt = epInt
 
-                // Start event polling
-                startEventPolling()
+                val pipe = RealUsbPipe(conn, epIn, epOut)
+                val transport = PtpTransport(pipe)
+                ptpTransport = transport
+
+                // Send OpenSession (0x1002, param 1)
+                try {
+                    transport.transaction(0x1002, intArrayOf(1), requireOk = true)
+                } catch (e: PtpException) {
+                    if (e.code == 0x201E) { // SessionAlreadyOpen
+                        try {
+                            transport.transaction(0x1003, intArrayOf(), requireOk = false)
+                        } catch (closeErr: Exception) {
+                            // ignore close failure before reopening
+                        }
+                        transport.transaction(0x1002, intArrayOf(1), requireOk = true)
+                    } else {
+                        throw e
+                    }
+                }
+
+                // Call GetDeviceInfo (0x1001) and parse with parseDeviceInfo
+                val devInfoRes = transport.transaction(0x1001, requireOk = true)
+                val devInfoBytes = devInfoRes.data ?: throw IOException("Empty GetDeviceInfo payload received from camera")
+                val deviceInfo = parseDeviceInfo(devInfoBytes)
+                currentDeviceInfo = deviceInfo
+
+                startEventLoopAndWorker(device, conn, epInt, transport)
+
+                val map = Arguments.createMap().apply {
+                    putString("manufacturer", deviceInfo.manufacturer)
+                    putString("model", deviceInfo.model)
+                    putInt("vendorExtensionId", deviceInfo.vendorExtensionId)
+
+                    val opsArray = Arguments.createArray()
+                    deviceInfo.operations.forEach { opsArray.pushInt(it) }
+                    putArray("operations", opsArray)
+
+                    val eventsArray = Arguments.createArray()
+                    deviceInfo.events.forEach { eventsArray.pushInt(it) }
+                    putArray("events", eventsArray)
+
+                    val propsArray = Arguments.createArray()
+                    deviceInfo.properties.forEach { propsArray.pushInt(it) }
+                    putArray("properties", propsArray)
+                }
 
                 withContext(Dispatchers.Main) {
-                    promise.resolve(true)
+                    promise.resolve(map)
                 }
             } catch (e: Exception) {
+                closeSessionInternal()
                 withContext(Dispatchers.Main) {
-                    promise.reject("SESSION_ERROR", e.message)
+                    val code = if (e is PtpException) "PTP_0x${e.code.toString(16).uppercase()}" else "OPEN_SESSION_FAILED"
+                    promise.reject(code, e.message ?: "Failed to open PTP session", e)
+                }
+            }
+        }
+    }
+
+    private fun startEventLoopAndWorker(
+        device: UsbDevice,
+        conn: UsbDeviceConnection,
+        epInt: UsbEndpoint,
+        transport: PtpTransport
+    ) {
+        val channel = Channel<Int>(Channel.UNLIMITED)
+        objectChannel = channel
+
+        // Event loop coroutine on Dispatchers.IO
+        eventJob = scope.launch {
+            val buf = ByteArray(64)
+            var consecutiveTimeouts = 0
+
+            while (isActive && connection != null) {
+                val read = conn.bulkTransfer(epInt, buf, buf.size, 500)
+                if (read < 0) {
+                    consecutiveTimeouts++
+                    val mgr = usbManager
+                    val isAttached = mgr?.deviceList?.values?.any { it.deviceId == device.deviceId } == true
+                    if (!isAttached || consecutiveTimeouts >= 10) {
+                        closeSessionInternal()
+                        sendEvent("USB_DISCONNECTED", null)
+                        break
+                    }
+                    continue
+                }
+
+                consecutiveTimeouts = 0
+                if (read >= 12) {
+                    val bb = ByteBuffer.wrap(buf, 0, read).order(ByteOrder.LITTLE_ENDIAN)
+                    bb.int // length
+                    bb.short // type
+                    val code = bb.short.toInt() and 0xFFFF
+                    bb.int // tx
+                    val paramCount = ((read - 12) / 4).coerceAtLeast(0)
+                    val params = IntArray(paramCount) { bb.int }
+
+                    when (code) {
+                        0x4002 -> { // ObjectAdded
+                            val handle = if (params.isNotEmpty()) params[0] else 0
+                            if (handle != 0) {
+                                channel.trySend(handle)
+                            }
+                        }
+                        0x4003 -> { // ObjectRemoved
+                            // Ignore as specified
+                        }
+                        0x400B -> { // DeviceReset
+                            scope.launch {
+                                try {
+                                    transport.transaction(0x1003, intArrayOf(), requireOk = false)
+                                    transport.transaction(0x1002, intArrayOf(1), requireOk = true)
+                                } catch (e: Exception) {
+                                    val errMap = Arguments.createMap().apply {
+                                        putString("code", "DEVICE_RESET_FAILED")
+                                        putString("message", e.message ?: "Failed to reset session")
+                                    }
+                                    sendEvent("USB_ERROR", errMap)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Download worker coroutine on Dispatchers.IO
+        downloadJob = scope.launch {
+            for (handle in channel) {
+                if (!isActive || connection == null) break
+
+                val photosDir = File(reactContext.filesDir, "Photos")
+                if (!photosDir.exists()) photosDir.mkdirs()
+
+                var partFile: File? = null
+                var targetFile: File? = null
+
+                try {
+                    // 1. GetObjectInfo (0x1008)
+                    val infoRes = transport.transaction(0x1008, intArrayOf(handle), requireOk = true)
+                    val infoData = infoRes.data ?: throw IOException("Empty GetObjectInfo data for handle $handle")
+                    val info = parseObjectInfo(infoData)
+
+                    val extUpper = info.filename.split('.').lastOrNull()?.uppercase() ?: ""
+                    val isSupportedExt = extUpper in listOf("JPG", "JPEG", "CR2", "CR3", "ARW", "NEF", "RAF", "RW2")
+                    val isJpegFormat = info.format == 0x3801
+
+                    if (!isSupportedExt && !isJpegFormat) {
+                        continue
+                    }
+
+                    // Sanitize file name (last path segment, no control characters, no leading dots)
+                    var rawName = File(info.filename).name
+                        .replace(Regex("[\\p{Cntrl}]"), "")
+                        .trimStart('.')
+                    if (rawName.isEmpty()) {
+                        val fallbackExt = if (isJpegFormat) "JPG" else "RAW"
+                        rawName = "DSC_$handle.$fallbackExt"
+                    }
+
+                    // Claim unique final name with File.createNewFile() in a loop (name, name_1, name_2)
+                    val dotIdx = rawName.lastIndexOf('.')
+                    val baseName = if (dotIdx != -1) rawName.substring(0, dotIdx) else rawName
+                    val fileExt = if (dotIdx != -1) rawName.substring(dotIdx) else ""
+
+                    var candidate = File(photosDir, rawName)
+                    var counter = 1
+                    while (!candidate.createNewFile()) {
+                        candidate = File(photosDir, "${baseName}_$counter$fileExt")
+                        counter++
+                    }
+                    targetFile = candidate
+
+                    // Stream object with transport.transaction(0x1009, intArrayOf(handle), sink = FileOutputStream(part))
+                    val part = File(photosDir, ".${System.currentTimeMillis()}_$handle.part")
+                    partFile = part
+
+                    val fos = FileOutputStream(part)
+                    try {
+                        transport.transaction(0x1009, intArrayOf(handle), sink = fos, requireOk = true)
+                        fos.flush()
+                        fos.fd.sync()
+                    } finally {
+                        fos.close()
+                    }
+
+                    // Check written size equals info.size (when info.size is not 0xFFFFFFFF)
+                    if (info.size != 0xFFFFFFFFL && part.length() != info.size) {
+                        throw IOException("Written size ${part.length()} does not match object info size ${info.size}")
+                    }
+
+                    if (candidate.exists()) {
+                        candidate.delete()
+                    }
+
+                    if (!part.renameTo(candidate)) {
+                        part.copyTo(candidate, overwrite = true)
+                        part.delete()
+                    }
+
+                    val event = Arguments.createMap().apply {
+                        putString("fileName", candidate.name)
+                        putString("localPath", "file://" + candidate.absolutePath)
+                        putDouble("fileSize", candidate.length().toDouble())
+                        putInt("width", info.width)
+                        putInt("height", info.height)
+                    }
+                    sendEvent("USB_PHOTO_CAPTURED", event)
+                } catch (e: Exception) {
+                    partFile?.let { if (it.exists()) it.delete() }
+                    targetFile?.let { if (it.exists() && it.length() == 0L) it.delete() }
+
+                    val errCode = if (e is PtpException) "PTP_0x${e.code.toString(16).uppercase()}" else "DOWNLOAD_FAILED"
+                    val errMap = Arguments.createMap().apply {
+                        putString("code", errCode)
+                        putString("message", e.message ?: "Failed downloading photo handle $handle")
+                    }
+                    sendEvent("USB_ERROR", errMap)
                 }
             }
         }
@@ -199,27 +429,64 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun captureShutter(promise: Promise) {
+        val transport = ptpTransport ?: run {
+            promise.reject("NOT_CONNECTED", "No active PTP camera session")
+            return
+        }
+        val devInfo = currentDeviceInfo
+        if (devInfo == null || !devInfo.operations.contains(0x100E)) {
+            promise.reject(
+                "CAPTURE_UNSUPPORTED",
+                "This camera does not support remote shutter over USB with the standard command. Press the shutter on the camera."
+            )
+            return
+        }
+
         scope.launch {
             try {
-                val conn = connection
-                val epOut = endpointOut
-                if (conn == null || epOut == null) {
-                    throw Exception("No active PTP camera session")
+                var lastCode = 0
+                for (attempt in 0..3) {
+                    val res = transport.transaction(0x100E, intArrayOf(0, 0), requireOk = false)
+                    lastCode = res.responseCode
+
+                    if (res.responseCode == 0x2001) { // RC_OK
+                        withContext(Dispatchers.Main) {
+                            promise.resolve(true)
+                        }
+                        return@launch
+                    }
+
+                    if (res.responseCode == 0x2019) { // DeviceBusy
+                        if (attempt < 3) {
+                            delay(300)
+                            continue
+                        }
+                    }
+
+                    if (res.responseCode == 0x2005) { // OperationNotSupported
+                        withContext(Dispatchers.Main) {
+                            promise.reject(
+                                "CAPTURE_UNSUPPORTED",
+                                "This camera does not support remote shutter over USB with the standard command. Press the shutter on the camera."
+                            )
+                        }
+                        return@launch
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        val hexCode = "0x${res.responseCode.toString(16).uppercase()}"
+                        promise.reject(hexCode, "Remote shutter failed with response $hexCode")
+                    }
+                    return@launch
                 }
 
-                val cmd = PtpProtocolHandler.createCommandPacket(
-                    PtpProtocolHandler.PTP_OP_INITIATE_CAPTURE,
-                    transactionId++,
-                    intArrayOf(0, 0)
-                )
-                conn.bulkTransfer(epOut, cmd, cmd.size, 2000)
-
                 withContext(Dispatchers.Main) {
-                    promise.resolve(true)
+                    val hexCode = "0x${lastCode.toString(16).uppercase()}"
+                    promise.reject(hexCode, "Device remained busy after 3 retries ($hexCode)")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    promise.reject("CAPTURE_ERROR", e.message)
+                    promise.reject("CAPTURE_ERROR", e.message ?: "Failed to execute shutter trigger", e)
                 }
             }
         }
@@ -227,29 +494,22 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun getBatteryLevel(promise: Promise) {
+        val transport = ptpTransport ?: run {
+            promise.resolve(null)
+            return
+        }
+        val devInfo = currentDeviceInfo
+        if (devInfo == null || !devInfo.properties.contains(0x5001)) {
+            promise.resolve(null)
+            return
+        }
+
         scope.launch {
             try {
-                val conn = connection
-                val epOut = endpointOut
-                val epIn = endpointIn
-                if (conn == null || epOut == null || epIn == null) {
-                    withContext(Dispatchers.Main) {
-                        promise.resolve(null)
-                    }
-                    return@launch
-                }
-
-                val cmd = PtpProtocolHandler.createCommandPacket(
-                    PtpProtocolHandler.PTP_OP_GET_DEVICE_PROP_VALUE,
-                    transactionId++,
-                    intArrayOf(PtpProtocolHandler.PTP_PROP_BATTERY_LEVEL.toInt())
-                )
-                conn.bulkTransfer(epOut, cmd, cmd.size, 1000)
-
-                val dataBuffer = ByteArray(512)
-                val read = conn.bulkTransfer(epIn, dataBuffer, dataBuffer.size, 1000)
-                if (read >= 13) {
-                    val battery = dataBuffer[12].toInt() and 0xFF
+                val res = transport.transaction(0x1015, intArrayOf(0x5001), requireOk = true)
+                val data = res.data
+                if (data != null && data.isNotEmpty()) {
+                    val battery = data[0].toInt() and 0xFF
                     withContext(Dispatchers.Main) {
                         promise.resolve(battery)
                     }
@@ -268,78 +528,53 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun closeSession(promise: Promise) {
-        isPollingEvents = false
+        scope.launch {
+            closeSessionInternal()
+            withContext(Dispatchers.Main) {
+                promise.resolve(true)
+            }
+        }
+    }
+
+    private fun closeSessionInternal() {
+        eventJob?.cancel()
+        eventJob = null
+        downloadJob?.cancel()
+        downloadJob = null
+        objectChannel?.close()
+        objectChannel = null
+
+        ptpTransport?.let { transport ->
+            try {
+                transport.transaction(0x1003, intArrayOf(), requireOk = false)
+            } catch (e: Exception) {
+                val errMap = Arguments.createMap().apply {
+                    putString("code", "CLOSE_SESSION_FAILED")
+                    putString("message", e.message ?: "Failed to send CloseSession")
+                }
+                sendEvent("USB_ERROR", errMap)
+            }
+        }
+
+        ptpTransport = null
+        currentDeviceInfo = null
+
         connection?.let { conn ->
-            ptpInterface?.let { conn.releaseInterface(it) }
-            conn.close()
+            ptpInterface?.let { iface ->
+                try {
+                    conn.releaseInterface(iface)
+                } catch (ignored: Exception) {}
+            }
+            try {
+                conn.close()
+            } catch (ignored: Exception) {}
         }
         connection = null
+        ptpInterface = null
+        endpointIn = null
+        endpointOut = null
+        endpointInterrupt = null
         activeDevice = null
-        promise.resolve(true)
-    }
-
-    private fun startEventPolling() {
-        isPollingEvents = true
-        scope.launch {
-            val buffer = ByteArray(64)
-            while (isPollingEvents && connection != null && endpointInterrupt != null) {
-                val read = connection?.bulkTransfer(endpointInterrupt, buffer, buffer.size, 1000) ?: -1
-                if (read > 0) {
-                    val resp = PtpProtocolHandler.parseResponse(buffer)
-                    if (resp.code == PtpProtocolHandler.PTP_EC_OBJECT_ADDED) {
-                        val objectHandle = if (resp.params.isNotEmpty()) resp.params[0] else 0
-                        retrievePtpObject(objectHandle)
-                    }
-                }
-                delay(100)
-            }
-        }
-    }
-
-    private fun retrievePtpObject(objectHandle: Int) {
-        scope.launch {
-            try {
-                val conn = connection ?: return@launch
-                val epOut = endpointOut ?: return@launch
-                val epIn = endpointIn ?: return@launch
-
-                // GetObject PTP command
-                val cmd = PtpProtocolHandler.createCommandPacket(
-                    PtpProtocolHandler.PTP_OP_GET_OBJECT,
-                    transactionId++,
-                    intArrayOf(objectHandle)
-                )
-                conn.bulkTransfer(epOut, cmd, cmd.size, 2000)
-
-                // Stream into output file
-                val targetDir = File(reactContext.getExternalFilesDir(null), "Photos")
-                if (!targetDir.exists()) targetDir.mkdirs()
-
-                val fileName = "DSC_PTP_${System.currentTimeMillis()}.JPG"
-                val targetFile = File(targetDir, fileName)
-                val fos = FileOutputStream(targetFile)
-
-                val readBuffer = ByteArray(16384)
-                var bytesRead: Int
-                while (true) {
-                    bytesRead = conn.bulkTransfer(epIn, readBuffer, readBuffer.size, 2000)
-                    if (bytesRead <= 0) break
-                    fos.write(readBuffer, 0, bytesRead)
-                }
-                fos.flush()
-                fos.close()
-
-                val event = Arguments.createMap().apply {
-                    putString("fileName", fileName)
-                    putString("localPath", "file://" + targetFile.absolutePath)
-                    putDouble("fileSize", targetFile.length().toDouble())
-                }
-
-                sendEvent("USB_PHOTO_CAPTURED", event)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
     }
 
     private fun sendEvent(eventName: String, params: WritableMap?) {
@@ -368,10 +603,8 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
 
     override fun onDeviceDetached(device: UsbDevice) {
         if (activeDevice?.deviceId == device.deviceId) {
-            isPollingEvents = false
-            connection?.close()
-            connection = null
-            activeDevice = null
+            closeSessionInternal()
+            sendEvent("USB_DISCONNECTED", null)
         }
         sendEvent("USB_DEVICE_DETACHED", null)
     }
@@ -381,4 +614,3 @@ class UsbTetherModule(private val reactContext: ReactApplicationContext) :
         permissionPromise = null
     }
 }
-
